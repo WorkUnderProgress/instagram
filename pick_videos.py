@@ -9,7 +9,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
-NEED = {"numpy": "numpy==2.5.3", "cv2": "opencv-python==5.0.0.93", "scenedetect": "scenedetect==0.7.1", "yt_dlp": "yt-dlp==2026.8.19", "torch": "torch==2.14.1",
+NEED = {"numpy": "numpy==2.5.3", "cv2": "opencv-python==5.0.0.93", "scenedetect": "scenedetect==0.7.1", "yt_dlp": "yt-dlp==2026.8.19", "curl_cffi": "yt-dlp[curl-cffi]==2026.8.19", "torch": "torch==2.14.1",
         "torchvision": "torchvision==0.29.1", "open_clip": "open_clip_torch==3.3.0", "pyiqa": "pyiqa==0.1.16", "transformers": "transformers==5.22.0", "timm": "timm==1.0.30",
         "einops": "einops==0.8.2", "yaml": "pyyaml==6.0.3", "aesthetic_predictor_v2_5": "aesthetic-predictor-v2-5==2024.12.18.1", "certifi": "certifi==2026.7.22",
         "pkg_resources": "setuptools==80.10.2"}  # pyiqa's LAION needs pkg_resources (gone in setuptools 81)
@@ -90,7 +90,8 @@ def normalise(m, fps, W=1080, H=1920):  # the frame as the reel shows it: HDR ->
 
 # ---------------------------------------------------------------- the template: download + cuts
 def friendly(e):
-    for pat, hint in [(r"age|not a bot|login required|empty media response|rate-limit", "needs a login: start this script with --cookies-from-browser safari (or chrome, edge)"),
+    for pat, hint in [(r"impersonat", "Instagram needs browser impersonation: run  python -m pip install -U \"yt-dlp[curl-cffi]\"  and restart this script"),
+                      (r"\bage\b|age.restricted|not a bot|login required|empty media response|rate-limit", "needs a login: start this script with --cookies-from-browser safari (or chrome, edge)"),
                       (r"Private video", "the video is private"), (r"unavailable|not available", "the video is unavailable (removed, region-locked, or a bad link)"),
                       (r"Unsupported URL", "not a Reel / Short link"), (r"getaddrinfo|Failed to resolve|timed out|ConnectionError", "no internet connection, or the site is unreachable"),
                       (r"Requested format is not available|No video formats found", "no video offered: update yt-dlp (python -m pip install -U yt-dlp) and install deno")]:
@@ -105,13 +106,22 @@ def fetch(link):  # Reel / Short link, or a video file -> templates/<id>/video.m
         if not (d / "video.mp4").exists(): d.mkdir(parents=True, exist_ok=True); shutil.copyfile(link, d / "video.mp4")
     else:
         quiet = type("Quiet", (), {k: lambda self, m: None for k in ("debug", "info", "warning", "error")})()
-        opts = {"quiet": True, "no_warnings": True, "logger": quiet, "noplaylist": True, "noprogress": True, "format": "bv*+ba/b", "merge_output_format": "mp4",
-                "outtmpl": str(TEMPLATES / "%(id)s" / "video.%(ext)s"), "ffmpeg_location": str(Path(binary("ffmpeg")).parent), **COOKIES}
-        try:
-            with yt_dlp.YoutubeDL(opts) as y:
+        base = {"quiet": True, "no_warnings": True, "logger": quiet, "noplaylist": True, "noprogress": True, "format": "bv*+ba/b", "merge_output_format": "mp4",
+                "outtmpl": str(TEMPLATES / "%(id)s" / "video.%(ext)s"), "ffmpeg_location": str(Path(binary("ffmpeg")).parent)}
+
+        def grab(extra):
+            with yt_dlp.YoutubeDL({**base, **extra}) as y:
                 info = y.extract_info(link, download=False); d = TEMPLATES / info["id"]
                 if not (d / "video.mp4").exists(): y.process_ie_result(info, download=True)
-        except yt_dlp.utils.DownloadError as e: raise RuntimeError(friendly(e)) from None
+                return info, d
+        try: info, d = grab(COOKIES)
+        except yt_dlp.utils.DownloadError as e:
+            if not re.search(r"empty media response|login required|rate-limit", str(e), re.I): raise RuntimeError(friendly(e)) from None
+            tried = {}; had = COOKIES.get("cookiesfrombrowser", ("",))[0]; COOKIES.pop("cookiesfrombrowser", None)  # the remembered browser failed too: forget it, try them all
+            for br in [x for x in ("chrome", "safari", "firefox", "edge") if x != had] + ([had] if had else []):
+                try: info, d = grab({"cookiesfrombrowser": (br,)}); COOKIES["cookiesfrombrowser"] = (br,); print(f"template_reel: Instagram login taken from {br}", flush=True); break
+                except Exception as x: tried[br] = last(re.sub(r"\x1b\[[0-9;]*m", "", str(x)))[:160]
+            else: raise RuntimeError(friendly(e) + " | cookies tried: " + "; ".join(f"{k}: {v}" for k, v in tried.items()) + " | if every one says the same 'empty media response', this reel itself is being refused (private/restricted, or Instagram rate-limiting you: wait a while); otherwise log in to instagram.com in that browser") from None
         (d / "caption.txt").write_text(info.get("description") or "", encoding="utf-8")  # the post's caption, for Copy caption / Save reel
         info = {k: info.get(k) for k in ("id", "title", "uploader", "webpage_url")} | {"url": link}
     if not (a := d / "audio.wav").exists() or a.stat().st_mtime < (d / "video.mp4").stat().st_mtime:
