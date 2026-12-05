@@ -9,7 +9,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
-NEED = {"numpy": "numpy==2.5.3", "cv2": "opencv-python==5.0.0.93", "scenedetect": "scenedetect==0.7.1", "yt_dlp": "yt-dlp==2026.8.19", "curl_cffi": "yt-dlp[curl-cffi]==2026.8.19", "torch": "torch==2.14.1",
+NEED = {"numpy": "numpy==2.5.3", "cv2": "opencv-python==5.0.0.93", "scenedetect": "scenedetect==0.7.1", "yt_dlp": "yt-dlp==2026.8.19", "curl_cffi": "curl-cffi==0.16.3", "torch": "torch==2.14.1",
         "torchvision": "torchvision==0.29.1", "open_clip": "open_clip_torch==3.3.0", "pyiqa": "pyiqa==0.1.16", "transformers": "transformers==5.22.0", "timm": "timm==1.0.30",
         "einops": "einops==0.8.2", "yaml": "pyyaml==6.0.3", "aesthetic_predictor_v2_5": "aesthetic-predictor-v2-5==2024.12.18.1", "certifi": "certifi==2026.7.22",
         "pkg_resources": "setuptools==80.10.2"}  # pyiqa's LAION needs pkg_resources (gone in setuptools 81)
@@ -100,7 +100,8 @@ def friendly(e):
 
 
 def fetch(link):  # Reel / Short link, or a video file -> templates/<id>/video.mp4 + audio.wav + source.json (no repeat download)
-    import yt_dlp
+    import yt_dlp; from yt_dlp.cookies import CookieLoadError
+    why = lambda x: x.__context__ if isinstance(x, CookieLoadError) and x.__context__ else x  # what the browser said, not just 'failed to load cookies'
     if Path(link).is_file():
         info = {"id": re.sub(r"[^\w.-]+", "_", Path(link).stem)[:80], "title": Path(link).stem, "url": str(Path(link).resolve())}; d = TEMPLATES / info["id"]
         if not (d / "video.mp4").exists(): d.mkdir(parents=True, exist_ok=True); shutil.copyfile(link, d / "video.mp4")
@@ -115,13 +116,13 @@ def fetch(link):  # Reel / Short link, or a video file -> templates/<id>/video.m
                 if not (d / "video.mp4").exists(): y.process_ie_result(info, download=True)
                 return info, d
         try: info, d = grab(COOKIES)
-        except yt_dlp.utils.DownloadError as e:
-            if not re.search(r"empty media response|login required|rate-limit", str(e), re.I): raise RuntimeError(friendly(e)) from None
+        except (yt_dlp.utils.DownloadError, CookieLoadError) as e:  # (CookieLoadError: the browser you started with can't be read: try the others)
+            if not (isinstance(e, CookieLoadError) or re.search(r"empty media response|login required|rate-limit", str(e), re.I)): raise RuntimeError(friendly(e)) from None
             tried = {}; had = COOKIES.get("cookiesfrombrowser", ("",))[0]; COOKIES.pop("cookiesfrombrowser", None)  # the remembered browser failed too: forget it, try them all
             for br in [x for x in ("chrome", "safari", "firefox", "edge") if x != had] + ([had] if had else []):
                 try: info, d = grab({"cookiesfrombrowser": (br,)}); COOKIES["cookiesfrombrowser"] = (br,); print(f"template_reel: Instagram login taken from {br}", flush=True); break
-                except Exception as x: tried[br] = last(re.sub(r"\x1b\[[0-9;]*m", "", str(x)))[:160]
-            else: raise RuntimeError(friendly(e) + " | cookies tried: " + "; ".join(f"{k}: {v}" for k, v in tried.items()) + " | if every one says the same 'empty media response', this reel itself is being refused (private/restricted, or Instagram rate-limiting you: wait a while); otherwise log in to instagram.com in that browser") from None
+                except Exception as x: tried[br] = last(re.sub(r"\x1b\[[0-9;]*m", "", str(why(x))))[:160]
+            else: raise RuntimeError(friendly(why(e)) + " | cookies tried: " + "; ".join(f"{k}: {v}" for k, v in tried.items()) + " | if every one says the same 'empty media response', this reel itself is being refused (private/restricted, or Instagram rate-limiting you: wait a while); otherwise log in to instagram.com in that browser") from None
         (d / "caption.txt").write_text(info.get("description") or "", encoding="utf-8")  # the post's caption, for Copy caption / Save reel
         info = {k: info.get(k) for k in ("id", "title", "uploader", "webpage_url")} | {"url": link}
     if not (a := d / "audio.wav").exists() or a.stat().st_mtime < (d / "video.mp4").stat().st_mtime:
@@ -187,9 +188,16 @@ def text_layer(d, step=3):  # the template's on-video text, lifted off its frame
             while (f := cap.read()[1]) is not None: yield f
         dets, fps, cut = {}, cv2.VideoCapture(str(src)).get(cv2.CAP_PROP_FPS), [0] + [c["frame"] for c in json.loads((d / "cuts.json").read_text())["cuts"]]
         shot = lambda k: sum(c <= k for c in cut)  # text usually changes at a cut: a look never spans one (one caption's pieces are joined later)
-        def sig(f, b):  # a box's bright strokes, where they are in the frame: the same letters as last time? (a font switch keeps the box, not the strokes)
-            x0, y0 = max(0, int(b[0])), max(0, int(b[1])); c = f[y0:int(b[3]), x0:int(b[2])]; g = cv2.cvtColor(c, cv2.COLOR_BGR2GRAY).astype(np.float32); r = int(0.35 * (b[3] - b[1])) | 1
-            return x0, y0, (g - cv2.morphologyEx(g, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r))) > 40) & (c.min(2) > 150)
+        def top(D, m):  # the strongest strokes of D among the pixels m
+            s = m & (D > 40); return s & (D >= np.percentile(D[s], 95) - 20) if s.any() else s
+        def hat(M, r, out, m=True):  # strokes of any colour (bits thinner than r): how far each pixel stands out from the scene around it (out), brighter in some channel, or else darker
+            e = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r)); O, C = cv2.morphologyEx(M, cv2.MORPH_OPEN, e), cv2.morphologyEx(M, cv2.MORPH_CLOSE, e); T, K = (M - O).max(2), (C - M).max(2)
+            far = lambda D: np.abs(np.median(M[s], 0) - out).max() if (s := top(D, m)).any() else 0  # (the gaps between white letters are dark bits too, in the scene's colour)
+            return T if far(T) > 30 or far(K) <= 30 else K
+        def sig(f, b):  # a box's strokes, where they are in the frame: the same letters as last time? (a font switch keeps the box, not the strokes)
+            x0, y0 = max(0, int(b[0])), max(0, int(b[1])); c = f[y0:int(b[3]), x0:int(b[2])].astype(np.float32)
+            D = hat(c, int(0.35 * (b[3] - b[1])) | 1, np.median(np.concatenate([c[0], c[-1], c[:, 0], c[:, -1]]), 0)); s = top(D, True)
+            return x0, y0, (D > 40) & (np.abs(c - np.median(c[s], 0)).max(2) < 100) if s.any() else s  # (strokes near its colour)
         def alike(s, t):  # the share of two sigs' strokes in the same place
             x0, y0 = min(s[0], t[0]), min(s[1], t[1]); m = np.zeros((2, max(s[1] + s[2].shape[0], t[1] + t[2].shape[0]) - y0, max(s[0] + s[2].shape[1], t[0] + t[2].shape[1]) - x0), bool)
             for i, (x, y, a) in enumerate((s, t)): m[i, y - y0:y - y0 + a.shape[0], x - x0:x - x0 + a.shape[1]] = a
@@ -206,30 +214,34 @@ def text_layer(d, step=3):  # the template's on-video text, lifted off its frame
                 t["f1"] = k; L = t["looks"][-1] if t["looks"] else None
                 if L and shot(L["z"]) == shot(k) and abs((b[2] - b[0]) - (L["b"][2] - L["b"][0])) < 0.3 * (b[3] - b[1]) and alike(s, L["s"]) > 0.5:
                     L["z"], L["s"], L["bz"] = k, s, b; L["mv"] = max(L["mv"], abs(b[1] + b[3] - L["b0"][1] - L["b0"][3]) / 2); L["b"] = [min(L["b"][0], b[0]), min(L["b"][1], b[1]), max(L["b"][2], b[2]), max(L["b"][3], b[3])]
-                else: t["looks"].append({"a": k, "z": k, "b": b, "b0": b, "bz": b, "mv": 0, "s": s})  # (a font switching every few frames: a look per font)
+                else:  # (the same strokes, moved as far as the box: a sign in the footage, sliding with the camera)
+                    if L and shot(L["z"]) == shot(k) and (v := np.round((np.add(b[:2], b[2:]) - np.add(L["bz"][:2], L["bz"][2:])) / 2).astype(int)) @ v >= 4 and v @ v < (b[3] - b[1]) ** 2 / 16 and alike((s[0] - v[0], s[1] - v[1], s[2]), L["s"]) > max(0.5, alike(s, L["s"]) + 0.1): t["moves"] = True
+                    else: t["looks"].append({"a": k, "z": k, "b": b, "b0": b, "bz": b, "mv": 0, "s": s})  # (a font switching every few frames: a look per font)
         mid = lambda L: (L["b"][1] + L["b"][3]) / 2  # captions keep their line (a new font may sit a little higher or lower); signs in the footage move
-        still = lambda t: max(L["mv"] for L in t["looks"]) < 0.01 * h and max(map(mid, t["looks"])) - min(map(mid, t["looks"])) < 0.5 * np.median([L["b"][3] - L["b"][1] for L in t["looks"]])
+        still = lambda t: "moves" not in t and max(L["mv"] for L in t["looks"]) < 0.01 * h and max(map(mid, t["looks"])) - min(map(mid, t["looks"])) < 0.5 * np.median([L["b"][3] - L["b"][1] for L in t["looks"]])
         looks = [dict(L, line=i) for i, t in enumerate(t for t in tr if t["f1"] - t["f0"] >= 0.4 * fps and still(t)) for L in t["looks"]]
         for L in looks: b, lh = L["b"], L["b"][3] - L["b"][1]; p = 0.3 * lh; L.update(r=[max(0, int(b[0] - p)), max(0, int(b[1] - p)), min(w, int(b[2] + p)), min(h, int(b[3] + p))], lh=lh, crops=[])
         for k, f in enumerate(frames()):  # 3. each look's letters, from up to 30 of its frames (and the ones up to the next detection with the same strokes: a font shown 3 frames gets all 3)
             for L in looks:
                 if L["a"] <= k < L["z"] + step and shot(k) == shot(L["a"]) and (k - L["a"]) % (1 + (L["z"] - L["a"]) // 30) == 0 and (k <= L["z"] or alike(sig(f, L["bz"]), L["s"]) > 0.5): x0, y0, x1, y1 = L["r"]; L["crops"].append(f[y0:y1, x0:x1])
         fin = lambda L: L.update(core=(c := L["alpha"] > 0.6), ring=cv2.dilate(c.astype(np.uint8), np.ones((5, 5), np.uint8), iterations=2).astype(bool) & ~cv2.dilate(c.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool))
-        for L in looks:  # bright thin strokes over a smooth background, that stay put while the scene behind them moves
-            cs = np.stack(L.pop("crops")).astype(np.float32); M = np.median(cs, 0); G = cv2.cvtColor(M, cv2.COLOR_BGR2GRAY); r = int(0.35 * L["lh"]) | 1
-            bg = cv2.morphologyEx(G, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r))); top = G - bg
-            L["raw"] = core = (top > 40) & (M.min(2) > 150) & ((cs.std(0).max(2) < 15) if len(cs) >= 5 else True); L["ok"] = core.sum() > 0.01 * core.size
-            if not L["ok"]: continue
-            br = core & (G > np.percentile(G[core], 95) - 20); seed = br & (np.abs(M - np.median(M[br], 0)).max(2) < 40)  # the text's own colour (white, cream, pale pink...): its brightest pixels and those like them
+        for L in looks:  # thin strokes of any colour over a smooth background, that stay put while the scene behind them moves
+            cs = np.stack(L.pop("crops")).astype(np.float32); M = np.median(cs, 0); G = M.mean(2); o = np.ones(G.shape, bool)
+            o[int(L["b"][1] - L["r"][1]):int(L["b"][3] - L["r"][1]), int(L["b"][0] - L["r"][0]):int(L["b"][2] - L["r"][0])] = False; sd = (cs.std(0).max(2) < 15) if len(cs) >= 5 else True
+            D = hat(M, r := int(0.35 * L["lh"]) | 1, out := np.median(M[o], 0), sd & ~o); L["raw"] = core = (D > 40) & sd
+            if (core & ~o).sum() <= 0.01 * core.size: L["ok"] = False; continue
+            C0 = np.median(M[top(D, core & ~o)], 0); g = M @ ((C0 - out) / max(np.abs(C0 - out).sum(), 1))  # the text's own colour (white, yellow, black...): its strongest strokes; then the crop in grey from the scene's colour to it (the text bright)
+            bg = cv2.morphologyEx(g, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r, r))); far = np.abs(M - C0).max(2)
+            L["raw"] = core = (g - bg > 40) & sd & (far < 100); seed = core & (far < 40)  # (only strokes near its colour: it keeps the scene apart from the letters)
             thin = cv2.erode(core.astype(np.uint8), np.ones((3, 3), np.uint8))  # pries apart bits of the scene that only touch a letter
             nl, lab, st, cen = cv2.connectedComponentsWithStats(thin, connectivity=4); hits = np.bincount(lab[seed & thin.astype(bool)], minlength=nl); by = L["b"][1] - L["r"][1]
             good = [i for i in range(1, nl) if hits[i] >= 0.3 * st[i, cv2.CC_STAT_AREA] and by - 0.1 * L["lh"] <= cen[i][1] <= by + 1.1 * L["lh"] and st[i, cv2.CC_STAT_HEIGHT] <= 1.3 * L["lh"]]
             core = core & cv2.dilate(np.isin(lab, good).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)  # letters: shapes mostly in the text's colour, on its line
             if core.sum() <= 0.01 * core.size or max([st[i, cv2.CC_STAT_HEIGHT] for i in good], default=0) < 0.4 * L["lh"]: L["ok"] = False; continue  # (a line's letters fill its box: bright bits behind dark text don't)
-            L["C"], CL = np.median(M[seed & core], 0), float(np.percentile(G[core], 90))
-            L["alpha"] = np.clip(top / np.maximum(CL - bg, 1), 0, 1) * (cv2.dilate(core.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2) > 0)
-            fin(L); c = L["core"]; L["Cm"] = float(np.median(G[c]))
-            L["ok"] = CL > 230 and (len(cs) < 3 or np.abs(cs.mean(3) - G)[:, c].mean() < 16)  # overlaid letters are solid and steady (a watermark is see-through)
+            L["C"], CL = np.median(M[seed & core], 0), float(np.percentile(g[core], 90))
+            L["alpha"] = np.clip((g - bg) / np.maximum(CL - bg, 1), 0, 1) * (cv2.dilate(core.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=2) > 0)
+            fin(L); c = L["core"]; L["Cm"] = np.median(M[c], 0)
+            L["ok"] = CL - np.median(bg[c]) > 40 and len(cs) >= 3 and np.abs(cs.mean(3) - G)[:, c].mean() < 16  # overlaid letters are solid and steady (a watermark is see-through), seen in 3 frames or more
         box = lambda A, B: [min(A["r"][0], B["r"][0]), min(A["r"][1], B["r"][1]), max(A["r"][2], B["r"][2]), max(A["r"][3], B["r"][3])]
         def put(L, k, r):  # L's k (raw / alpha) on the frame area r
             m = np.zeros((r[3] - r[1], r[2] - r[0]), L[k].dtype); m[L["r"][1] - r[1]:L["r"][3] - r[1], L["r"][0] - r[0]:L["r"][2] - r[0]] = L[k]; return m
@@ -247,8 +259,8 @@ def text_layer(d, step=3):  # the template's on-video text, lifted off its frame
             best = {}
             for L in looks:
                 if L["a"] - step <= k < L["z"] + step and shot(k) in L["shots"]:
-                    x0, y0, x1, y1 = L["r"]; G = cv2.cvtColor(f[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY).astype(np.float32); c, g = np.median(G[L["core"]]), np.median(G[L["ring"]])
-                    if c - g > 25 and abs(c - L["Cm"]) < 30 and L["core"].sum() > best.get(L["line"], {"core": np.zeros(1)})["core"].sum(): best[L["line"]] = L
+                    x0, y0, x1, y1 = L["r"]; F = f[y0:y1, x0:x1].astype(np.float32); c, g = np.median(F[L["core"]], 0), np.median(F[L["ring"]], 0)
+                    if np.abs(c - g).max() > 25 and np.abs(c - L["Cm"]).max() < 30 and L["core"].sum() > best.get(L["line"], {"core": np.zeros(1)})["core"].sum(): best[L["line"]] = L
             for L in best.values(): L["frames"].append(k)
         shutil.rmtree(j.parent, ignore_errors=True); j.parent.mkdir(parents=True); sprites = []
         for i, L in enumerate(L for L in looks if L["frames"]):  # imencode + write_bytes: cv2.imwrite can't take non-ASCII paths on Windows
