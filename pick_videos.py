@@ -216,7 +216,7 @@ def text_layer(d, step=3):  # the template's on-video text, lifted off its frame
                     L["z"], L["s"], L["bz"] = k, s, b; L["mv"] = max(L["mv"], abs(b[1] + b[3] - L["b0"][1] - L["b0"][3]) / 2); L["b"] = [min(L["b"][0], b[0]), min(L["b"][1], b[1]), max(L["b"][2], b[2]), max(L["b"][3], b[3])]
                 else:  # (the same strokes, moved as far as the box: a sign in the footage, sliding with the camera)
                     if L and shot(L["z"]) == shot(k) and (v := np.round((np.add(b[:2], b[2:]) - np.add(L["bz"][:2], L["bz"][2:])) / 2).astype(int)) @ v >= 4 and v @ v < (b[3] - b[1]) ** 2 / 16 and alike((s[0] - v[0], s[1] - v[1], s[2]), L["s"]) > max(0.5, alike(s, L["s"]) + 0.1): t["moves"] = True
-                    else: t["looks"].append({"a": k, "z": k, "b": b, "b0": b, "bz": b, "mv": 0, "s": s})  # (a font switching every few frames: a look per font)
+                    t["looks"].append({"a": k, "z": k, "b": b, "b0": b, "bz": b, "mv": 0, "s": s})  # (a font switching every few frames: a look per font)
         mid = lambda L: (L["b"][1] + L["b"][3]) / 2  # captions keep their line (a new font may sit a little higher or lower); signs in the footage move
         still = lambda t: "moves" not in t and max(L["mv"] for L in t["looks"]) < 0.01 * h and max(map(mid, t["looks"])) - min(map(mid, t["looks"])) < 0.5 * np.median([L["b"][3] - L["b"][1] for L in t["looks"]])
         looks = [dict(L, line=i) for i, t in enumerate(t for t in tr if t["f1"] - t["f0"] >= 0.4 * fps and still(t)) for L in t["looks"]]
@@ -354,9 +354,10 @@ def current():  # "Current": CLIP ViT-B/32 (LAION aesthetic head + zero-shot int
     from PIL import Image
     pos = ["an eye-catching, interesting photo", "a beautiful, vibrant photo full of life", "a stunning scenic photo", "a photo of people having fun"]
     neg = ["a boring, dull photo", "a blurry, out of focus photo", "a dark, underexposed photo", "a photo of nothing in particular", "a black screen"]
-    hf.HF_HUB_OFFLINE = True  # cached weights; download only when missing
+    was, hf.HF_HUB_OFFLINE = hf.HF_HUB_OFFLINE, True  # cached weights; download only when missing
     try: model, _, prep = open_clip.create_model_and_transforms("ViT-B-32-quickgelu", pretrained="openai")
     except Exception: hf.HF_HUB_OFFLINE = False; model, _, prep = open_clip.create_model_and_transforms("ViT-B-32-quickgelu", pretrained="openai")
+    finally: hf.HF_HUB_OFFLINE = was  # (the switch is app-wide: left on, a model ticked with it can't download, e.g. Aesthetic v2.5's first use)
     model.eval(); head = MODELS_DIR / "laion_aesthetic_vit_b_32_linear.pth"
     if not head.is_file(): head.parent.mkdir(parents=True, exist_ok=True); torch.hub.download_url_to_file(LAION_HEAD, str(head))
     head = torch.load(head, map_location="cpu", weights_only=True)
