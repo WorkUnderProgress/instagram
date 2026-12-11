@@ -564,8 +564,8 @@ def editing(reel):  # the reel being edited (its .json is reloaded after a resta
 
 def replace(reel, i, mode, path="", seed=None, start=0.0):  # 5 delta-stratified candidates for shot i: same = 5 moments in one video; random = 5 videos across ordering; slide = the moment you picked
     for r in S["readers"].values(): r.cap and r.cap.release()  # the previous replace's cv2 caps hold ffmpeg decoder threads; free them before probing fresh videos
-    S["readers"].clear(); S["metas"].clear()
-    data, d = editing(reel); s = data["shots"][i]; rnd = random.Random(seed); fps = data["fps"]
+    S["readers"].clear(); S["metas"].clear()  # + the template's own clip for the shot, last (original: only that one)
+    data, d = editing(reel); s = {k: x for k, x in data["shots"][i].items() if k != "orig"}; rnd = random.Random(seed); fps = data["fps"]
     L = (s["end_f"] - s["start_f"]) / fps; tries, thr = data.get("tries", TRIES), data["threshold"]
     keys = models(data.get("models", ["current"])); cands = []
     if mode == "path":
@@ -582,7 +582,7 @@ def replace(reel, i, mode, path="", seed=None, start=0.0):  # 5 delta-stratified
             start = max(0.0, min(D - L - 0.1, 0.2 * k * D + dt)); r = rate(v, start, L, keys)
             busy(f"Shot {i + 1} · tab {k + 1}/5 · score {r['score']:.2f}")
             cands.append({**s, "src": str(v), **r, "low": r["score"] < thr})
-    else:
+    elif mode != "original":
         pool = videos(data["folder"]); n = len(pool); dt = rnd.uniform(0, 0.2)
         for k in range(min(5, n)):
             lo, hi = int(0.2 * k * n), min(n, int(0.2 * (k + 1) * n))
@@ -590,7 +590,8 @@ def replace(reel, i, mode, path="", seed=None, start=0.0):  # 5 delta-stratified
             anc = min(int((0.2 * k + dt) * n), hi - 1); vids = [pool[anc], *rnd.sample(pool[lo:anc] + pool[anc + 1:hi], hi - lo - 1)]
             try: cands.append({**s, **search(vids, L, tries, thr, rnd, f"Shot {i + 1} · tab {k + 1}/5", keys)})
             except RuntimeError: pass
-    if not cands: raise RuntimeError(f"no usable video longer than {L:.2f} s")
+    if not cands and mode != "original": raise RuntimeError(f"no usable video longer than {L:.2f} s")
+    probe_video(o := d / "video.mp4"); cands.append({**s, "src": str(o), **rate(o, max(0, round((s["start_f"] - 0.25) / fps, 3)), max(L, 0.5), keys), "low": False, "orig": True})  # a quarter frame early: lands on its first frame
     (d / "previews").mkdir(exist_ok=True)
     for k, c in enumerate(cands):
         busy(f"Rendering {k + 1}/{len(cands)}"); out = d / "previews" / f"shot{i + 1}_tab{k + 1}_{stamp()}.mp4"
@@ -903,7 +904,7 @@ body{margin:0;font:14px system-ui,sans-serif;background:#111;color:#eee;display:
 #bar div{min-width:0;overflow:hidden;box-shadow:inset -2px 0 #111;font-size:9px;line-height:14px;text-align:center;color:#9ab;background:#2a3442;transition:background .15s} #bar div.on{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;font-weight:600}
 #bar div.unsure{box-shadow:inset -2px 0 #e74c3c} #bar div.low{background:#5a2626;color:#f99} /* shadows, not borders: borders would add width and skew the time scale */ #head{position:absolute;top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 6px #fff;pointer-events:none}
 #ctl,#edit{display:flex;flex:none;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;font-size:12px} button{background:#1e1e1e;color:#ddd;border:1px solid #333;border-radius:12px;padding:3px 12px;font-size:12px;cursor:pointer} button:hover{background:#2a2a2a}
-button.hot{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;border-color:transparent;font-weight:600} #edit input{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:12px;padding:3px 10px;font-size:12px;width:280px}
+button:disabled{opacity:.4;cursor:default} button.hot{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;border-color:transparent;font-weight:600} #edit input{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:12px;padding:3px 10px;font-size:12px;width:280px}
 #info{color:#888;width:100%;text-align:center} #info .q,.cap .q{color:#e74c3c} #msg{color:#aaa} #stage{flex:1;min-height:0;display:flex;gap:16px;justify-content:center} .cap{font-size:12px;color:#aaa;display:flex;gap:8px;align-items:center} .cap b{color:#eee} #R .cap b{color:#f5b041}
 figure{margin:0;flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;gap:6px} figure video{flex:1;min-height:0;width:100%;object-fit:contain}
 #tabs{display:flex;gap:4px;flex:none} .tab{padding:2px 10px;background:#1b1b1b;border:1px solid #333;border-radius:10px;cursor:pointer;font-size:11px;color:#aaa} .tab:hover{background:#2a2a2a} .tab.on{background:#e67e22;color:#111;border-color:transparent} .tab .lo{color:#e74c3c}
@@ -926,7 +927,7 @@ figure{margin:0;flex:1;min-width:0;display:flex;flex-direction:column;align-item
 <input type="checkbox" id="tx" checked> <span id="txn">On-video text</span></label>
 <button id="k4" hidden title="From your original videos: plain, AI and AI smooth (60 fps) 4K versions, next to Save reel's files (Mac: ~30-50 min)">Make 4K</button><span id="info"></span></div>
 <div id="edit" hidden><span id="choose"><button data-m="same">Same video</button><button id="slideSame">Slide same video</button><button data-m="random">Random video</button><button class="browse">Choose a video</button>
-  <button id="x">✕</button></span>
+  <button data-m="original" title="The template's own clip for this shot (its on-video text and any watermark are in it)">Original</button><button id="x">✕</button></span>
   <span id="msg"></span><span id="decide" hidden><button id="keep" class="hot">Keep new</button><button id="againSame">Try again: same video</button>
   <button id="againRand">Try again: random video</button><button class="browse">Try again: choose a video</button><button id="cancel">Cancel</button></span></div>
 <div id="stage"><figure id="L"><div class="cap" hidden><b>Current</b><span id="lcap"></span><button id="lplay">▶ Play</button><label><input type="checkbox" id="lloop"> Loop</label></div>
@@ -942,7 +943,7 @@ figure{margin:0;flex:1;min-width:0;display:flex;flex-direction:column;align-item
   <span>Drag the window · ← →: 0.1 s · Shift + ← →: 1 s · Space: play · Enter: use · Esc: back</span></div></div>
 <script>
 const D = /*DATA*/null, $ = s => document.querySelector(s), P = $('#player'), Q = $('#cand'), T = f => f / D.fps;
-const fmt = s => `${Math.floor(s / 60)}:${(s % 60).toFixed(2).padStart(5, '0')}`, name = s => s.src.split(/[\\/]/).pop();
+const fmt = s => `${Math.floor(s / 60)}:${(s % 60).toFixed(2).padStart(5, '0')}`, name = s => s.orig ? 'Original' : s.src.split(/[\\/]/).pop();
 const seek = f => P.currentTime = T(f + 0.5);  // middle of frame f: never lands on its neighbour
 let cur = 0, whole = false, pend = null; P.src = D.video;
 D.shots.forEach((s, i) => $('#bar').insertAdjacentHTML('beforeend',  // cuts[i] ends shot i
@@ -996,7 +997,7 @@ function pick(i, play = true) {
     + (c ? ` · <span class="${c.sure ? '' : 'q'}">cut ${c.sure ? '' : '(unsure) '}by ${c.by.join('+')}</span>` : '')
     + (s.src ? `<br>from ${name(s)} @ ${fmt(s.start)} · score ${s.score.toFixed(2)}${s.low ? ' <span class="q">(low: best found)</span>' : ''}`
       + (s.scores && Object.keys(s.scores).length > 1 ? ` (${Object.entries(s.scores).map(([k, v]) => `${k} ${v.toFixed(2)}`).join(' · ')})` : '') : '');
-  $('#lcap').innerHTML = s.src ? ` ${name(s)} @ ${fmt(s.start)} · ${s.score.toFixed(2)}` : '';
+  $('#lcap').innerHTML = s.src ? ` ${name(s)} @ ${fmt(s.start)} · ${s.score.toFixed(2)}` : ''; $('#choose [data-m=same]').disabled = $('#slideSame').disabled = !!s.orig;  // "same video" of the original: the template itself
 }
 $('#bar').onclick = e => { if (pend) return; const x = (e.clientX - $('#bar').getBoundingClientRect().left) / $('#bar').clientWidth * D.frames;
   pick(D.shots.findIndex(s => x < s.end_f)); };
@@ -1014,12 +1015,12 @@ const post = (u, b) => fetch(u, {method: 'POST', body: JSON.stringify(b)}).then(
 const ui = (choose, decide, msg = '') => { $('#edit').hidden = !(choose || decide || msg); $('#choose').hidden = !choose; $('#decide').hidden = !decide; $('#msg').textContent = msg; };
 function compare(p) {  // current clip on the left (never touched here), 5 proposals on the right as tabs; null closes the split
   pend = p; $('#R').hidden = !p; $('#L .cap').hidden = !p; if (!p) return Q.removeAttribute('src'), Q.load();
-  $('#tabs').hidden = p.cs.length <= 1; $('#tabs').innerHTML = p.cs.map((c, j) => `<span class="tab" data-i="${j}">${j + 1}${c.low ? '<span class="lo">*</span>' : ''}</span>`).join("");
+  $('#tabs').hidden = p.cs.length <= 1; $('#tabs').innerHTML = p.cs.map((c, j) => `<span class="tab" data-i="${j}">${c.orig ? 'Original' : j + 1}${c.low ? '<span class="lo">*</span>' : ''}</span>`).join("");
   document.querySelectorAll('#tabs .tab').forEach(t => t.onclick = () => { pend.tab = +t.dataset.i; show(); });
   show(); ui(false, true);
 }
 function show() {
-  const c = pend.cs[pend.tab]; Q.src = c.preview; Q.muted = P.muted; Q.loop = $('#rloop').checked;
+  const c = pend.cs[pend.tab]; Q.src = c.preview; Q.muted = P.muted; Q.loop = $('#rloop').checked; $('#againSame').disabled = !!c.orig;
   $('#rcap').innerHTML = ` ${name(c)} @ ${fmt(c.start)} · ${c.score.toFixed(2)}${c.low ? ' <span class="q">(low)</span>' : ''}`;
   document.querySelectorAll('#tabs .tab').forEach((t, j) => t.classList.toggle('on', j === pend.tab));
 }
