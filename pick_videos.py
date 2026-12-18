@@ -32,6 +32,10 @@ ESRGAN = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/real
 RIFE = "https://github.com/Fannovel16/ComfyUI-Frame-Interpolation/releases/download/models/rife426.pth"  # RIFE 4.26 (Practical-RIFE, MIT): Make 4K's in-between frames
 TEXTDET = "https://huggingface.co/opencv/text_detection_ppocr/resolve/main/text_detection_en_ppocrv3_2023may.onnx"  # PP-OCRv3 text detector (OpenCV zoo, Apache-2.0): finds the template's on-video text
 K4 = {"denoise": 0.3, "ai": 0.6, "grain": 3, "crf": 16}  # Make 4K's AI version: Real-ESRGAN denoise 0..1 (low keeps texture), AI share of the blend with the plain upscale, grain strength, x264 quality
+SEEDVR2 = "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/archive/refs/heads/main.zip"  # SeedVR2 (ByteDance) through numz's runner, both Apache-2.0: Make 4K's _4k_seedvr2; its weights come from Hugging Face
+SV = {"dit": "seedvr2_ema_3b-Q8_0.gguf", "batch": 5, "res": 2160}  # the 3B model, 8-bit (fits 16 GB), frames looked at together (4n+1), short side of its output
+SV_NEED = {"diffusers": "diffusers==0.43.0", "gguf": "gguf==0.19.0", "peft": "peft==0.22.0", "rotary_embedding_torch": "rotary-embedding-torch==0.9.2", "omegaconf": "omegaconf==2.4.0",
+           "psutil": "psutil==7.2.2", "matplotlib": "matplotlib==3.11.2"}  # its runner's packages, installed on the first Make 4K
 LOCK, SCORE, TEXT, LOADED, COOKIES, DOVER_FRAMES, TEXT_ERR = threading.Lock(), threading.Lock(), threading.Lock(), {}, {}, {}, {}  # SCORE: one scoring job at a time (Slide's score, a replace); TEXT: one text search
 THUMBS = CACHE / "thumbs"  # Choose a video's icons: <hash of path+size+mtime>_<duration s>.jpg
 state = {"stage": "setup", "tries": TRIES, "threshold": THRESHOLD, "max_tries": MAX_TRIES}
@@ -724,33 +728,33 @@ def rife():  # RIFE 4.26 (Practical-RIFE's IFNet_HDv3): net(a, b, t) = the frame
     w = {k.removeprefix("module."): v for k, v in torch.load(f, map_location="cpu").items()}; net = Net(); net.load_state_dict({k: w[k] for k in net.state_dict()}); return net.eval()
 
 
-def make4k(reel, text=False):  # Make 4K: a lossless 1080p render from your original videos (same cuts, 60 fps at least), then 2160x3840 three times (text: with the on-video text), next to Save reel's files:
-    import cv2, torch  # _4k_plain (lanczos), _4k_ai (Real-ESRGAN 2x, blended with the plain one, light grain), _4k_ai_smooth (the same, with RIFE's in-between frames where a slower clip repeats one). The Mac's GPU when there is one
+def make4k(reel, text=False):  # Make 4K: a lossless 1080p render from your original videos (same cuts, 60 fps at least), then 2160x3840 twice (text: with the on-video text), next to Save reel's files:
+    import cv2, torch  # _4k_ai_smooth (Real-ESRGAN 2x blended with lanczos, light grain, RIFE's in-between frames where a slower clip repeats one), then _4k_seedvr2 (SeedVR2 on the same smooth frames, shot by shot). The Mac's GPU when there is one
     data, d = editing(reel); src = d / data["video"]; out = Path(data["folder"]) / OUTPUT / src.stem; out.mkdir(parents=True, exist_ok=True); fps = max(data["fps"], 60)
     shots = [{**s, "start_f": round(s["start_f"] * fps / data["fps"]), "end_f": round(s["end_f"] * fps / data["fps"])} for s in data["shots"]]  # the cuts at that rate
     busy("4K: a lossless 1080p render from your videos"); tmp = d / f"{src.stem}_4k_master.mp4"; render(shots, fps, tmp, d / "audio.wav", crf=0)
     c = next(s for s in probe(tmp)["streams"] if s["codec_type"] == "video")  # its colour tags, kept on both 4K files
     col = [x for k, o in (("color_range", "-color_range"), ("color_space", "-colorspace"), ("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc")) if c.get(k) not in (None, "unknown") for x in (o, c[k])]
     enc = lambda name: ["-c:v", "libx264", "-crf", K4["crf"], "-preset", "medium", "-pix_fmt", "yuv420p", *col, "-c:a", "copy", "-movflags", "+faststart", out / f"{src.stem}_{name}.mp4"]
-    ins, g = burn(d, text, 2160, 3840, 1, pre="scale=2160:3840:flags=lanczos"); (gf := d / "text.graph.txt").write_text(g)
-    busy("4K (plain): upscaling"); ff(["-i", tmp, *ins, "-/filter_complex", gf, "-map", "[v]", "-map", "0:a", *enc("4k_plain")], "4K plain")
     dev = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"; half = dev != "cpu"
     busy("4K (AI): loading Real-ESRGAN and RIFE"); net = esrgan().to(dev); net = net.half() if half else net; mid = rife().to(dev)
     n = sum(lens := [s["end_f"] - s["start_f"] for s in shots]); cuts = set(np.cumsum(lens).tolist())  # each shot's first frame
     rgb = f"scale=out_color_matrix={ {'bt470bg': 'bt470'}.get(c.get('color_space'), c.get('color_space') or 'bt709')}:out_range={c.get('color_range') or 'tv'},format=yuv420p,noise=alls={K4['grain']}:allf=t,setparams=" + ":".join(  # raw RGB carries no colour tags: set them
         f"{p}={c[k]}" for k, p in (("color_range", "range"), ("color_primaries", "color_primaries"), ("color_transfer", "color_trc"), ("color_space", "colorspace")) if c.get(k) not in (None, "unknown"))
     dec = subprocess.Popen([binary("ffmpeg"), "-v", "error", "-i", str(tmp), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
-    ins, g = burn(d, text, 2160, 3840, 2, post=rgb); gf.write_text(g)
-    pipe = lambda name: subprocess.Popen([binary("ffmpeg"), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "2160x3840", "-r", str(fps), "-i", "-", "-i", str(tmp),
-                               *map(str, ins), "-/filter_complex", str(gf), "-map", "[v]", "-map", "1:a", *map(str, enc(name))], stdin=subprocess.PIPE)
-    outs, t0, gpu = [pipe("4k_ai"), pipe("4k_ai_smooth")], time.time(), lambda a: torch.from_numpy(a).to(dev).permute(2, 0, 1)[None].float() / 255
+    ins, g = burn(d, text, 2160, 3840, 2, post=rgb); (gf := d / "text.graph.txt").write_text(g); sv = d / "seedvr2"; shutil.rmtree(sv, ignore_errors=True); (sv / "in").mkdir(parents=True)
+    raw = lambda s, *a: subprocess.Popen([binary("ffmpeg"), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", s, "-r", str(fps), "-i", "-", *map(str, a)], stdin=subprocess.PIPE)
+    outs = [raw("2160x3840", "-i", tmp, *ins, "-/filter_complex", gf, "-map", "[v]", "-map", "1:a", *enc("4k_ai_smooth")),  # + the smooth frames at 1080p, lossless, one clip per shot: SeedVR2's input
+            raw("1080x1920", "-c:v", "libx264", "-crf", 0, "-pix_fmt", "yuv444p", "-force_key_frames", ",".join(f"{(f - 0.5) / fps:.5f}" for f in sorted(cuts)[:-1]), "-f", "segment",
+                "-segment_frames", ",".join(map(str, sorted(cuts)[:-1])), "-reset_timestamps", 1, sv / "in" / "shot%03d.mp4")]
+    t0, gpu = time.time(), lambda a: torch.from_numpy(a).to(dev).permute(2, 0, 1)[None].float() / 255
     byte = lambda y: (y.clamp(0, 1) * 255).round().byte()[0].permute(1, 2, 0).contiguous().cpu().numpy()
     def up(f):  # a 1080x1920 frame -> its AI 4K one: Real-ESRGAN x4, then exactly half, blended with lanczos
         x = gpu(f); ai = torch.nn.functional.avg_pool2d(net(x.half() if half else x).float(), 2)
         return byte(K4["ai"] * ai + (1 - K4["ai"]) * gpu(cv2.resize(f, (2160, 3840), interpolation=cv2.INTER_LANCZOS4))).tobytes()
-    def flush(nxt):  # prev's repeats: _4k_ai keeps them, _4k_ai_smooth gets RIFE's frames between prev and nxt (none across a cut); 1080 wide padded to 1088 for RIFE
+    def flush(nxt):  # prev's repeats become RIFE's frames between prev and nxt (none across a cut: kept as repeats); 1080 wide padded to 1088 for RIFE
         p = lambda f: torch.nn.functional.pad(gpu(f), (0, 8, 0, 0), mode="replicate")
-        for j in range(1, rep + 1): outs[0].stdin.write(prev[1]); outs[1].stdin.write(prev[1] if nxt is None else up(byte(mid(p(prev[0]), p(nxt), j / (rep + 1))[:, :, :, :1080])))
+        for j in range(1, rep + 1): m = prev[0] if nxt is None else byte(mid(p(prev[0]), p(nxt), j / (rep + 1))[:, :, :, :1080]); outs[0].stdin.write(prev[1] if nxt is None else up(m)); outs[1].stdin.write(m.tobytes())
     prev, rep = None, 0
     try:
         with torch.no_grad():
@@ -758,11 +762,23 @@ def make4k(reel, text=False):  # Make 4K: a lossless 1080p render from your orig
                 if len(b := dec.stdout.read(1080 * 1920 * 3)) < 1080 * 1920 * 3: break
                 f = np.frombuffer(b, np.uint8).reshape(1920, 1080, 3).copy()
                 if prev and k not in cuts and np.array_equal(f, prev[0]): rep += 1; continue  # a repeated frame: a 30 fps clip in a 60 fps reel
-                flush(None if k in cuts else f); y = up(f); [o.stdin.write(y) for o in outs]; prev, rep = (f, y), 0; left = (time.time() - t0) / (k + 1) * (n - k - 1)
-                busy(f"4K (AI + smooth): frame {k + 1} / {n} · about {int(left // 60)} min {int(left % 60):02d} s left")
+                flush(None if k in cuts else f); y = up(f); outs[0].stdin.write(y); outs[1].stdin.write(f.tobytes()); prev, rep = (f, y), 0; left = (time.time() - t0) / (k + 1) * (n - k - 1)
+                busy(f"4K (AI smooth): frame {k + 1} / {n} · about {int(left // 60)} min {int(left % 60):02d} s left")
             flush(None)
     finally: [o.stdin.close() for o in outs]; dec.kill(); [o.wait() for o in outs]; tmp.unlink(missing_ok=True); gf.unlink(missing_ok=True)
-    if any(o.returncode for o in outs): raise RuntimeError("4K (AI): the encode failed")
+    if any(o.returncode for o in outs): shutil.rmtree(sv, ignore_errors=True); raise RuntimeError("4K (AI): the encode failed")
+    try:  # SeedVR2: its runner (downloaded once, its packages installed once), all the shots in one run so the model loads once; its weights download on the first run
+        if not (repo := MODELS_DIR / "seedvr2" / "ComfyUI-SeedVR2_VideoUpscaler-main").is_dir(): z = repo.with_suffix(".zip"); z.parent.mkdir(parents=True, exist_ok=True); torch.hub.download_url_to_file(SEEDVR2, str(z)); shutil.unpack_archive(z, repo.parent); z.unlink()
+        if missing := [p for m, p in SV_NEED.items() if not importlib.util.find_spec(m)]: busy("4K (SeedVR2): installing its packages"); subprocess.run([sys.executable, "-m", "pip", "install", *missing], check=True)
+        busy("4K (SeedVR2): loading (the first time it downloads its model, a few GB)"); log = []
+        r = subprocess.Popen([sys.executable, *map(str, [repo / "inference_cli.py", sv / "in", "--output", sv / "out", "--model_dir", repo.parent, "--dit_model", SV["dit"], "--resolution", SV["res"],
+                              "--batch_size", SV["batch"], "--vae_encode_tiled", "--vae_decode_tiled", "--cache_dit", "--cache_vae", "--video_backend", "ffmpeg"])], cwd=repo, text=True, encoding="utf-8", errors="replace",
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=os.environ | {"PATH": str(Path(binary("ffmpeg")).parent) + os.pathsep + os.environ.get("PATH", "")})
+        for line in r.stdout: log.append(line); (m := re.search(r"Processing file (\d+)/(\d+)", line)) and busy(f"4K (SeedVR2): shot {m[1]} / {m[2]} (your 4K AI smooth file is already saved)")
+        if r.wait(): raise RuntimeError("4K (SeedVR2) failed (4K AI smooth is saved): " + "".join(log[-3:]).strip()[-300:])
+        (lst := sv / "list.txt").write_text("".join(f"file '{f.as_posix()}'\n" for f in sorted((sv / "out").glob("shot*.mp4")))); ins, g = burn(d, text, 2160, 3840, 1, pre="scale=2160:3840:flags=lanczos", post=rgb); gf.write_text(g)
+        busy("4K (SeedVR2): joining the shots"); ff(["-f", "concat", "-safe", "0", "-i", lst, *ins, "-i", out / f"{src.stem}_4k_ai_smooth.mp4", "-/filter_complex", gf, "-map", "[v]", "-map", f"{len(ins) // 2 + 1}:a", *enc("4k_seedvr2")], "4K SeedVR2")
+    finally: shutil.rmtree(sv, ignore_errors=True); gf.unlink(missing_ok=True)
     state.update(stage="exported", folder=str(out), msg=""); return out
 
 
@@ -925,7 +941,7 @@ figure{margin:0;flex:1;min-width:0;display:flex;flex-direction:column;align-item
 <label><input type="checkbox" id="loop" checked> Loop shot</label><button id="all">Play whole reel</button><button id="rep" hidden>Replace clip</button>
 <button id="export" class="hot" hidden>Save reel</button><button id="capt" hidden title="The template post's caption, to paste under your reel (Save reel also writes it as caption.txt)">Copy caption</button><label id="txl" hidden title="The template's own on-video text: same font, place and timing. Only shows or hides it; Save reel and Make 4K follow this box and the pieces ticked in the list on the right">
 <input type="checkbox" id="tx" checked> <span id="txn">On-video text</span></label>
-<button id="k4" hidden title="From your original videos: plain, AI and AI smooth (60 fps) 4K versions, next to Save reel's files (Mac: ~30-50 min)">Make 4K</button><span id="info"></span></div>
+<button id="k4" hidden title="From your original videos: AI smooth and SeedVR2 4K versions (60 fps), next to Save reel's files (Mac: AI smooth ~30-50 min, then SeedVR2, which can take much longer)">Make 4K</button><span id="info"></span></div>
 <div id="edit" hidden><span id="choose"><button data-m="same">Same video</button><button id="slideSame">Slide same video</button><button data-m="random">Random video</button><button class="browse">Choose a video</button>
   <button data-m="original" title="The template's own clip for this shot (its on-video text and any watermark are in it)">Original</button><button id="x">✕</button></span>
   <span id="msg"></span><span id="decide" hidden><button id="keep" class="hot">Keep new</button><button id="againSame">Try again: same video</button>
@@ -1114,7 +1130,7 @@ $('#rep').onclick = () => ui(true, false); $('#x').onclick = () => ui(false, fal
 $('#againSame').onclick = () => replace('same', pend.cs[pend.tab].src);  // 5 more moments of the current tab's video
 $('#againRand').onclick = () => replace('random');
 $('#export').onclick = () => post('/export', {reel, text: txOn()}).then(() => wait(s => ui(false, false, `Saved: ${s.folder}`)));
-$('#k4').onclick = () => post('/4k', {reel, text: txOn()}).then(() => wait(s => ui(false, false, `4K saved (plain, AI, AI smooth): ${s.folder}`)));
+$('#k4').onclick = () => post('/4k', {reel, text: txOn()}).then(() => wait(s => ui(false, false, `4K saved (AI smooth, SeedVR2): ${s.folder}`)));
 let caption = '';  // fetched now: the clipboard only takes a copy made right at the click
 $('#capt').onclick = () => { const t = Object.assign(document.createElement('textarea'), {value: caption}); document.body.append(t); t.select();
   (navigator.clipboard?.writeText(caption) ?? Promise.reject()).catch(() => document.execCommand('copy')).finally(() => t.remove());
