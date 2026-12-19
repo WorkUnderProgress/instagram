@@ -33,7 +33,7 @@ RIFE = "https://github.com/Fannovel16/ComfyUI-Frame-Interpolation/releases/downl
 TEXTDET = "https://huggingface.co/opencv/text_detection_ppocr/resolve/main/text_detection_en_ppocrv3_2023may.onnx"  # PP-OCRv3 text detector (OpenCV zoo, Apache-2.0): finds the template's on-video text
 K4 = {"denoise": 0.3, "ai": 0.6, "grain": 3, "crf": 16}  # Make 4K's AI version: Real-ESRGAN denoise 0..1 (low keeps texture), AI share of the blend with the plain upscale, grain strength, x264 quality
 SEEDVR2 = "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/archive/refs/heads/main.zip"  # SeedVR2 (ByteDance) through numz's runner, both Apache-2.0: Make 4K's _4k_seedvr2; its weights come from Hugging Face
-SV = {"dit": "seedvr2_ema_3b-Q8_0.gguf", "batch": 5, "res": 2160}  # the 3B model, 8-bit (fits 16 GB), frames looked at together (4n+1), short side of its output
+SV = {"dit": "seedvr2_ema_3b-Q8_0.gguf", "batch": 5, "res": (2160, 1440, 1080)}  # the 3B model, 8-bit (fits 16 GB), frames looked at together (4n+1), short side of its output (the next one when out of memory)
 SV_NEED = {"diffusers": "diffusers==0.43.0", "gguf": "gguf==0.19.0", "peft": "peft==0.22.0", "rotary_embedding_torch": "rotary-embedding-torch==0.9.2", "omegaconf": "omegaconf==2.4.0",
            "psutil": "psutil==7.2.2", "matplotlib": "matplotlib==3.11.2"}  # its runner's packages, installed on the first Make 4K
 LOCK, SCORE, TEXT, LOADED, COOKIES, DOVER_FRAMES, TEXT_ERR = threading.Lock(), threading.Lock(), threading.Lock(), {}, {}, {}, {}  # SCORE: one scoring job at a time (Slide's score, a replace); TEXT: one text search
@@ -770,12 +770,16 @@ def make4k(reel, text=False):  # Make 4K: a lossless 1080p render from your orig
     try:  # SeedVR2: its runner (downloaded once, its packages installed once), all the shots in one run so the model loads once; its weights download on the first run
         if not (repo := MODELS_DIR / "seedvr2" / "ComfyUI-SeedVR2_VideoUpscaler-main").is_dir(): z = repo.with_suffix(".zip"); z.parent.mkdir(parents=True, exist_ok=True); torch.hub.download_url_to_file(SEEDVR2, str(z)); shutil.unpack_archive(z, repo.parent); z.unlink()
         if missing := [p for m, p in SV_NEED.items() if not importlib.util.find_spec(m)]: busy("4K (SeedVR2): installing its packages"); subprocess.run([sys.executable, "-m", "pip", "install", *missing], check=True)
-        busy("4K (SeedVR2): loading (the first time it downloads its model, a few GB)"); log = []
-        r = subprocess.Popen([sys.executable, *map(str, [repo / "inference_cli.py", sv / "in", "--output", sv / "out", "--model_dir", repo.parent, "--dit_model", SV["dit"], "--resolution", SV["res"],
-                              "--batch_size", SV["batch"], "--vae_encode_tiled", "--vae_decode_tiled", "--cache_dit", "--cache_vae", "--video_backend", "ffmpeg"])], cwd=repo, text=True, encoding="utf-8", errors="replace",
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=os.environ | {"PATH": str(Path(binary("ffmpeg")).parent) + os.pathsep + os.environ.get("PATH", "")})
-        for line in r.stdout: log.append(line); (m := re.search(r"Processing file (\d+)/(\d+)", line)) and busy(f"4K (SeedVR2): shot {m[1]} / {m[2]} (your 4K AI smooth file is already saved)")
-        if r.wait(): raise RuntimeError("4K (SeedVR2) failed (4K AI smooth is saved): " + "".join(log[-3:]).strip()[-300:])
+        del net, mid; LOADED.clear(); dev == "mps" and torch.mps.empty_cache()  # this app's models leave the GPU's shared memory to SeedVR2 (the scoring ones reload when next used)
+        for res in SV["res"]:  # out of memory: again at a smaller size (lanczos to 4K when joined)
+            busy(f"4K (SeedVR2): loading (the first time it downloads its model, a few GB) · {res}p"); log = []; shutil.rmtree(sv / "out", ignore_errors=True)
+            r = subprocess.Popen([sys.executable, *map(str, [repo / "inference_cli.py", sv / "in", "--output", sv / "out", "--model_dir", repo.parent, "--dit_model", SV["dit"], "--resolution", res,
+                                  "--batch_size", SV["batch"], "--vae_encode_tiled", "--vae_decode_tiled", "--cache_dit", "--cache_vae", "--video_backend", "ffmpeg"])], cwd=repo, text=True, encoding="utf-8", errors="replace",
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=os.environ | {"PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8", "PATH": str(Path(binary("ffmpeg")).parent) + os.pathsep + os.environ.get("PATH", "")})
+            for line in r.stdout: log.append(line); (m := re.search(r"Processing file (\d+)/(\d+)", line)) and busy(f"4K (SeedVR2): shot {m[1]} / {m[2]} · {res}p (your 4K AI smooth file is already saved)")
+            if not r.wait() or "out of memory" not in (t := "".join(log)).lower(): break
+        if r.returncode: (lf := out / f"{src.stem}_4k_seedvr2_log.txt").write_text(t, encoding="utf-8"); raise RuntimeError(
+            f"4K (SeedVR2) failed (4K AI smooth is saved): {next((x.strip() for x in reversed(log) if 'rror' in x), t.strip()[-300:])[-300:]} · its full log: {lf}")
         (lst := sv / "list.txt").write_text("".join(f"file '{f.as_posix()}'\n" for f in sorted((sv / "out").glob("shot*.mp4")))); ins, g = burn(d, text, 2160, 3840, 1, pre="scale=2160:3840:flags=lanczos", post=rgb); gf.write_text(g)
         busy("4K (SeedVR2): joining the shots"); ff(["-f", "concat", "-safe", "0", "-i", lst, *ins, "-i", out / f"{src.stem}_4k_ai_smooth.mp4", "-/filter_complex", gf, "-map", "[v]", "-map", f"{len(ins) // 2 + 1}:a", *enc("4k_seedvr2")], "4K SeedVR2")
     finally: shutil.rmtree(sv, ignore_errors=True); gf.unlink(missing_ok=True)
