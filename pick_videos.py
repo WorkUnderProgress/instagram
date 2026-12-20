@@ -36,6 +36,8 @@ SEEDVR2 = "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/archive/refs/he
 SV = {"dit": "seedvr2_ema_3b-Q8_0.gguf", "batch": 5, "res": (2160, 1440, 1080)}  # the 3B model, 8-bit (fits 16 GB), frames looked at together (4n+1), short side of its output (the next one when out of memory)
 SV_NEED = {"diffusers": "diffusers==0.43.0", "gguf": "gguf==0.19.0", "peft": "peft==0.22.0", "rotary_embedding_torch": "rotary-embedding-torch==0.9.2", "omegaconf": "omegaconf==2.4.0",
            "psutil": "psutil==7.2.2", "matplotlib": "matplotlib==3.11.2"}  # its runner's packages, installed on the first Make 4K
+INVENTORY = {"per_cut": 100, "per_video": 5, "close": 0.15, "ahead": 5}  # Best found: clips kept per shot, most per video per shot, how far below a video's best a spot may score and still count, seconds decoded ahead
+INV, WANT = {}, [0]  # Best found's worker (its reel, progress, stop switch); your jobs waiting for the models (the worker lets them go first)
 LOCK, SCORE, TEXT, LOADED, COOKIES, DOVER_FRAMES, TEXT_ERR = threading.Lock(), threading.Lock(), threading.Lock(), {}, {}, {}, {}  # SCORE: one scoring job at a time (Slide's score, a replace); TEXT: one text search
 THUMBS = CACHE / "thumbs"  # Choose a video's icons: <hash of path+size+mtime>_<duration s>.jpg
 state = {"stage": "setup", "tries": TRIES, "threshold": THRESHOLD, "max_tries": MAX_TRIES}
@@ -450,11 +452,13 @@ FILES = {"current": [MODELS_DIR / "hub/models--timm--vit_base_patch32_clip_224.o
          "aes-v2.5": [MODELS_DIR / "hub/models--google--siglip-so400m-patch14-384", HUB / "checkpoints/aesthetic_predictor_v2_5.pth"]}  # where each model's weights land
 
 
-def value(key, raw, history=()):  # 0..1, equal weight for every model: how this clip compares with that model's typical clips
-    if len(history) >= 30 or (key not in calibration and len(history) >= 5): mu, sd = statistics.fmean(history), statistics.stdev(history)
-    elif key in calibration: mu, sd = calibration[key]["mean"], calibration[key]["sd"]
-    else: return 0.5  # not calibrated and too few scores yet: neutral
-    return statistics.NormalDist(mu, max(sd, 1e-6)).cdf(raw)
+def dist(key, history=()):  # a model's typical clips as a normal curve (None: not calibrated and too few scores yet)
+    if len(history) >= 30 or (key not in calibration and len(history) >= 5): return statistics.NormalDist(statistics.fmean(history), max(statistics.stdev(history), 1e-6))
+    if key in calibration: return statistics.NormalDist(calibration[key]["mean"], max(calibration[key]["sd"], 1e-6))
+
+
+def value(key, raw, history=()): return n.cdf(raw) if (n := dist(key, history)) else 0.5  # 0..1, equal weight for every model: how this clip compares with that model's typical clips (neutral when unknown)
+def scorer(keys): n = {k: dist(k, stats.get("raw:" + k, [])) for k in keys}; return lambda raw: round(statistics.fmean(n[k].cdf(x) if n[k] else 0.5 for k, x in raw.items()), 4)  # raw scores -> the combined score, as rate() makes it
 
 
 # ---------------------------------------------------------------- filling the shots
@@ -576,8 +580,8 @@ def replace(reel, i, mode, path="", seed=None, start=0.0):  # 5 delta-stratified
         p = Path(path.strip().strip('"'))
         if not p.is_file(): raise RuntimeError(f"not a video file: {p}")
         cands.append({**s, **search([p], L, tries, thr, rnd, f"Shot {i + 1}", keys)})
-    elif mode == "slide":  # scored for reference only: never marked low
-        v = S["slide"]; probe_video(v); cands.append({**s, "src": str(v), **rate(v, start, max(L, 0.5), keys), "low": False})
+    elif mode in ("slide", "best"):  # the moment you picked (in Slide, or from Best found), scored for reference only: never marked low
+        v = S["slide"] if mode == "slide" else Path(path); probe_video(v); cands.append({**s, "src": str(v), **rate(v, start, max(L, 0.5), keys), "low": False})
     elif mode == "same":
         v = Path(path.strip().strip('"')) if path else Path(s["src"]); m = probe_video(v)
         if not m: raise RuntimeError(f"cannot probe {v}")
@@ -650,7 +654,81 @@ def slide(reel, i, k):  # Slide: the video (grid tile k, or the shot's own when 
 
 def slide_score(reel, i, start):  # the window's score, for reference only; the models load quietly the first time
     data, d = editing(reel); s = data["shots"][i]
-    with SCORE: keys = models(data.get("models", ["current"]), True); probe_video(S["slide"]); return rate(S["slide"], start, max((s["end_f"] - s["start_f"]) / data["fps"], 0.5), keys)
+    WANT[0] += 1
+    with SCORE: WANT[0] -= 1; keys = models(data.get("models", ["current"]), True); probe_video(S["slide"]); return rate(S["slide"], start, max((s["end_f"] - s["start_f"]) / data["fps"], 0.5), keys)
+
+
+# ---------------------------------------------------------------- Best found: an inventory of the best clips for each shot, found in the background
+def inv_file(data, d): return d / f"inventory_{hashlib.sha1(json.dumps([data['folder'], sorted(data.get('models', ['current'])), [s['end_f'] - s['start_f'] for s in data['shots']]]).encode()).hexdigest()[:10]}.json"
+
+
+def inv_start(reel):  # the worker for the reel being viewed (one at a time; the next waits for the last to stop: a new version of the reel carries on the same inventory)
+    if INV.get("reel") == reel and INV["thread"].is_alive(): return
+    old = INV.get("thread"); INV.get("stop") and INV["stop"].set(); INV.update(reel=reel, stop=(e := threading.Event()), done=0, total=0, err="")
+    INV["thread"] = threading.Thread(target=inventory, args=(reel, e, old), daemon=True); INV["thread"].start()
+
+
+def spots(a, L, per, close):  # start times of the best windows L s long over per-second values a: the best, then others within `close` of it overlapping it by at most a third
+    if not len(st := np.arange(0, len(a) - L + 1e-9, 0.25)): return []
+    c = np.concatenate([[0], np.cumsum(a)]); F = lambda x: c[(i := np.floor(x).astype(int))] + (x - i) * a[np.minimum(i, len(a) - 1)]  # a's running total at x seconds
+    sc = (F(st + L) - F(st)) / L; keep = []
+    for j in np.argsort(-sc):
+        if sc[j] < sc.max() - close or len(keep) == per: break
+        if all(abs(st[j] - st[k]) >= 2 * L / 3 for k in keep): keep.append(j)
+    return [(float(st[j]), float(sc[j])) for j in keep]
+
+
+def inventory(reel, stop, old=None):  # every video in random order, scored a second at a time (decoding ahead while your jobs have the models), its best spots per shot
+    old and old.join()                # rescored exactly as Replace does, kept in the template folder up to INVENTORY's limits; it carries on where it stopped
+    import cv2
+    try:
+        data = json.loads((TEMPLATES / reel).with_suffix(".json").read_text()); d = (TEMPLATES / reel).parent; keys = data.get("models", ["current"]); f = inv_file(data, d)
+        inv = json.loads(f.read_text()) if f.is_file() else {"done": [], "cuts": [[] for _ in data["shots"]]}; (pics := d / "inventory").mkdir(exist_ok=True)
+        pool = videos(data["folder"]); Ls = [max((s["end_f"] - s["start_f"]) / data["fps"], 0.5) for s in data["shots"]]; n = 30 * 960 * 540 * 3
+        def exact(rd, s, L):  # one window, as rate() scores it: each model after any job of yours waiting for it
+            fr, raw = rd.frames(s, L), {}
+            for k in keys if len(fr) > 1 else []:
+                while WANT[0]: time.sleep(0.05)
+                with SCORE: models([k], True); raw[k] = LOADED[k](fr)
+            return fr, raw
+        for v in order([v for v in pool if str(v) not in inv["done"]], random.Random()):
+            INV.update(done=len(set(inv["done"]) & set(map(str, pool))), total=len(pool))
+            if stop.is_set(): return
+            try: m = describe(v)
+            except Exception: m = None
+            p = m and subprocess.Popen([binary("ffmpeg"), "-v", "error", "-i", str(v), "-an", "-vf", ",".join(normalise(m, 30, 540, 960)[:-1]), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+            buf, sec, eof = [], [], not p
+            while not stop.is_set() and (buf or not eof):  # a second at a time: decode ahead, score when the models are free
+                if len(buf) < INVENTORY["ahead"] and not eof: eof = len(b := p.stdout.read(n)) < n; eof or buf.append(np.frombuffer(b, np.uint8).reshape(30, 960, 540, 3))
+                elif not WANT[0] and SCORE.acquire(False):
+                    try: models(keys, True); fr = buf.pop(0); sec.append({k: LOADED[k](fr) for k in keys})
+                    finally: SCORE.release()
+                else: time.sleep(0.05)
+            p and p.kill()
+            if stop.is_set(): return
+            comb = scorer(keys); a = np.array([comb(r) for r in sec]); rd, memo = None, {}  # memo: shots of the same length share a window's score
+            for i, L in enumerate(Ls):
+                for s, guess in spots(a, L, INVENTORY["per_video"], INVENTORY["close"]):
+                    lst = inv["cuts"][i]
+                    if len(lst) >= INVENTORY["per_cut"] and guess < min(map(comb, (e["raw"] for e in lst))) - 0.1: continue  # can't make the list
+                    if (s, L) not in memo: rd = rd or Reader(v, m); fr, raw = exact(rd, s, L); memo[s, L] = (fr[len(fr) // 2] if raw else None, raw)
+                    im, raw = memo[s, L]
+                    if not raw: continue
+                    (pics / (img := hashlib.sha1(f"{v}|{s}|{i}".encode()).hexdigest()[:12] + ".jpg")).write_bytes(cv2.imencode(".jpg", cv2.cvtColor(cv2.resize(im, (180, 320)), cv2.COLOR_RGB2BGR))[1].tobytes())
+                    lst.append({"src": str(v), "start": round(s, 3), "raw": raw, "img": img}); lst.sort(key=lambda e: -comb(e["raw"]))
+                    for e in lst[INVENTORY["per_cut"]:]: (pics / e["img"]).unlink(missing_ok=True)
+                    del lst[INVENTORY["per_cut"]:]
+            rd and rd.cap and rd.cap.release(); inv["done"].append(str(v)); (tmp := f.with_suffix(".part")).write_text(json.dumps(inv)); tmp.replace(f)  # whole, then in place
+        INV.update(done=len(pool), total=len(pool))
+    except Exception as e: traceback.print_exc(); INV["err"] = last(e)
+
+
+def best(reel, i):  # Best found's list for shot i: every clip found so far, best first (scored afresh; clips whose video is gone drop out), for the grid
+    data, d = editing(reel); s = data["shots"][i]; L = (s["end_f"] - s["start_f"]) / data["fps"]; comb = scorer(data.get("models", ["current"]))
+    inv = json.loads(f.read_text()) if (f := inv_file(data, d)).is_file() else {"cuts": [[] for _ in data["shots"]]}
+    es = sorted(([comb(e["raw"]), e] for e in inv["cuts"][i] if Path(e["src"]).is_file()), key=lambda x: -x[0]); S["grid"] = [Path(e["src"]) for _, e in es]
+    return {"tiles": [{"name": Path(e["src"]).name, "path": e["src"], "start": e["start"], "len": L, "dur": L, "score": sc, "img": f"/t/{d.name}/inventory/{e['img']}"} for sc, e in es],
+            "cur": next((k for k, (_, e) in enumerate(es) if e["src"] == s["src"] and abs(e["start"] - s["start"]) < 0.05), -1), "need": 0, **{k: INV.get(k) for k in ("done", "total", "err")}}
 
 
 def keep(tab=0):  # the selected tab's clip becomes the shot's clip, and the reel is re-rendered with it right away
@@ -806,13 +884,15 @@ class H(SimpleHTTPRequestHandler):
         if q[0] == "/models": return self.reply(model_info())
         if q[0] == "/estimate": return self.reply(estimate(int(a["shots"]), int(a["tries"]), float(a["threshold"]), max(1, int(a["videos"])),
                                                            [k for k in a.get("models", "current").split(",") if k in MODELS] or ["current"]))
-        if q[0].endswith("_view.html") and (j := TEMPLATES / unquote(q[0][3:]).replace("_view.html", ".json")).is_file():  # always today's viewer
-            return self.reply(VIEW.replace("/*DATA*/null", j.read_text()), "text/html; charset=utf-8")
+        if q[0].endswith("_view.html") and (j := TEMPLATES / unquote(q[0][3:]).replace("_view.html", ".json")).is_file():  # always today's viewer; Best found's worker starts on it
+            inv_start(unquote(q[0][3:]).replace("_view.html", ".mp4")); return self.reply(VIEW.replace("/*DATA*/null", j.read_text()), "text/html; charset=utf-8")
         if q[0].startswith("/t/"): return self.send_file(TEMPLATES / q[0][3:])
         try:  # Choose a video: the grid's list, one icon (made on first ask)
             if q[0] == "/caption": return self.reply({"text": caption((TEMPLATES / a["reel"]).parent)})
             if q[0] == "/text": return self.reply(text_status((TEMPLATES / a["reel"]).parent))  # On-video text: its pieces once found
             if q[0] == "/list": return self.reply(grid(a["reel"], int(a["shot"])))
+            if q[0] == "/best": return self.reply(best(a["reel"], int(a["shot"])))  # Best found: the shot's list; /inv: how far the search is
+            if q[0] == "/inv": return self.reply({k: INV.get(k) for k in ("done", "total", "err")})
             if q[0] == "/thumb": return self.reply(tile(thumb(S["grid"][int(a["i"])])))
             if q[0] == "/slide": return self.reply(slide(a["reel"], int(a["shot"]), int(a["i"])))  # Slide: open a video, score a window
             if q[0] == "/score": return self.reply(slide_score(a["reel"], int(a["shot"]), float(a["start"])))
@@ -833,9 +913,11 @@ class H(SimpleHTTPRequestHandler):
                                        [k for k in a.get("models", ["current"]) if k in MODELS] or ["current"]),
                "/replace": lambda: replace(a["reel"], int(a["shot"]), a["mode"], a.get("path", ""), start=float(a.get("start", 0))), "/keep": lambda: keep(int(a.get("tab", 0))), "/export": lambda: export(a["reel"], bool(a.get("text"))), "/4k": lambda: make4k(a["reel"], bool(a.get("text")), bool(a.get("sv")))}[route]
         def run():
-            try:
-                with SCORE: job()  # waits for a Slide score in flight: they share the decoders and models
-            except Exception as e: traceback.print_exc(); state.update(stage="error", msg=last(e))
+            WANT[0] += 1  # Best found's worker lets it have the models next
+            with SCORE:
+                WANT[0] -= 1
+                try: job()  # waits for a Slide score in flight: they share the decoders and models
+                except Exception as e: traceback.print_exc(); state.update(stage="error", msg=last(e))
         busy("Finishing the score first (the models load the first time)" if SCORE.locked() else "Starting"); threading.Thread(target=run, daemon=True).start(); self.reply({"ok": True})
 
     def send_file(self, p, anywhere=False):  # with HTTP Range, so the browser can seek in the video; templates/ only, unless the caller checked p
@@ -948,7 +1030,7 @@ figure{margin:0;flex:1;min-width:0;display:flex;flex-direction:column;align-item
 <input type="checkbox" id="tx" checked> <span id="txn">On-video text</span></label>
 <label id="seedl" hidden title="Make 4K also makes a SeedVR2 4K version after AI smooth: experimental; on a Mac it can take hours"><input type="checkbox" id="seed" autocomplete="off"> + SeedVR2</label>
 <button id="k4" hidden title="From your original videos: a 4K AI smooth version (60 fps), next to Save reel's files (Mac: ~30-50 min)">Make 4K</button><span id="info"></span></div>
-<div id="edit" hidden><span id="choose"><button data-m="same">Same video</button><button id="slideSame">Slide same video</button><button data-m="random">Random video</button><button class="browse">Choose a video</button>
+<div id="edit" hidden><span id="choose"><button data-m="same">Same video</button><button id="slideSame">Slide same video</button><button data-m="random">Random video</button><button id="bestb" title="Every clip found so far for this shot, best first: your videos are searched in the background while the reel is open">Best found</button><button class="browse">Choose a video</button>
   <button data-m="original" title="The template's own clip for this shot (its on-video text and any watermark are in it)">Original</button><button id="x">✕</button></span>
   <span id="msg"></span><span id="decide" hidden><button id="keep" class="hot">Keep new</button><button id="againSame">Try again: same video</button>
   <button id="againRand">Try again: random video</button><button class="browse">Try again: choose a video</button><button id="cancel">Cancel</button></span></div>
@@ -1074,15 +1156,17 @@ async function fill(g) {  // icons not made yet, one at a time per worker: what'
   for (let k; g === G && (k = todo()) >= 0;) { const t = g.tiles[k]; t.busy = true; const r = await fetch(`/thumb?i=${k}`).then(r => r.json()).catch(() => ({}));
     if (g !== G) return; Object.assign(t, 'dur' in r ? r : {img: null, dur: null}); paint(k); }
 }
-async function browse() {
-  const fresh = G?.shot !== cur;  // a new grid for this shot; the same shot reopens as you left it
+const searched = r => r.err ? `search stopped: ${r.err}` : r.total && r.done < r.total ? `still searching: ${r.done} / ${r.total} videos` : r.total ? `all ${r.total} videos searched` : 'search starting';
+async function browse(best = false) {  // best: Best found's clips for this shot (always fresh), on the same grid
+  const fresh = best || G?.best || G?.shot !== cur;  // a new grid for this shot; the same shot reopens as you left it
   if (fresh) {
-    ui(false, false, 'Loading your videos…'); const r = await fetch(`/list?reel=${encodeURIComponent(reel)}&shot=${cur}`).then(r => r.json()).catch(e => ({error: String(e)}));
+    ui(false, false, best ? 'Loading the best clips found…' : 'Loading your videos…'); const r = await fetch(`/${best ? 'best' : 'list'}?reel=${encodeURIComponent(reel)}&shot=${cur}`).then(r => r.json()).catch(e => ({error: String(e)}));
     if (r.error) return ui(!pend, !!pend, 'Failed: ' + r.error);
-    G = {...r, shot: cur, top: 0}; hi = -1; seen.clear(); io.disconnect(); $('#gn').textContent = `${r.tiles.length} videos`;
+    if (best && !r.tiles.length) return ui(!pend, !!pend, `Best found: no clips yet (${searched(r)})`);
+    G = {...r, shot: cur, top: 0, best}; hi = -1; seen.clear(); io.disconnect(); $('#gn').textContent = best ? `Best found for shot ${cur + 1}: ${r.tiles.length} clips · ${searched(r)}` : `${r.tiles.length} videos`;
     $('#tiles').replaceChildren(...r.tiles.map((t, k) => { t.el = Object.assign(document.createElement('div'), {className: 'v' + (k === r.cur ? ' cur' : ''),
       innerHTML: '<div class="im"></div><span></span>', onclick: () => light(k), ondblclick: () => use(k)});
-      t.el.dataset.k = k; t.el.lastChild.textContent = t.name; io.observe(t.el); return t.el; }));
+      t.el.dataset.k = k; t.el.lastChild.textContent = best ? `${t.score.toFixed(2)} · ${t.name} @ ${fmt(t.start)}` : t.name; io.observe(t.el); return t.el; }));
     r.tiles.forEach((t, k) => paint(k));
   }
   ui(false, false); $('#grid').hidden = false; document.activeElement?.blur(); $('#tiles').scrollTop = G.top;
@@ -1090,14 +1174,17 @@ async function browse() {
   if (fresh) setTimeout(() => { for (let n = 0; n < 4; n++) fill(G); }, 100);  // after the first layout, so what's on screen is known
 }
 const ungrid = () => { G.top = $('#tiles').scrollTop; $('#grid').hidden = true; };
-function use(k) { const t = G.tiles[k]; if (!t || t.short) return; unlook(); ungrid(); replace('path', t.path); }
-function look(k) {  // tile k's whole video, starting from its icon
-  const t = G.tiles[k]; if (!t) return; light(k); LV.poster = t.img || ''; LV.src = `/v?i=${k}`; LV.play().catch(() => {});
+function use(k) { const t = G.tiles[k]; if (!t || t.short) return; unlook(); ungrid(); G.best ? replace('best', t.path, t.start) : replace('path', t.path); }
+let LC = null;  // Best found's clip being previewed: [start, end], looped
+function look(k) {  // tile k's whole video, starting from its icon (Best found: just its clip, muted, looped)
+  const t = G.tiles[k]; if (!t) return; light(k); LV.poster = t.img || ''; LC = G.best ? [t.start, t.start + t.len] : null; LV.muted = !!LC; LV.src = `/v?i=${k}${LC ? '#t=' + t.start : ''}`; LV.play().catch(() => {});
   $('#lname').textContent = t.name + (t.short ? ' · shorter than this shot' : ''); $('#lsel').disabled = $('#lslide').disabled = !!t.short; $('#look').hidden = false; document.activeElement?.blur();
 }
 const unlook = () => { LV.pause(); LV.removeAttribute('src'); LV.load(); $('#look').hidden = true; };
 LV.onerror = () => LV.getAttribute('src') && ($('#lname').textContent += " · this browser can't play it (Select still works)");
-document.querySelectorAll('.browse').forEach(b => b.onclick = browse);
+document.querySelectorAll('.browse').forEach(b => b.onclick = () => browse()); $('#bestb').onclick = () => browse(true);
+setInterval(() => { if (LC && !$('#look').hidden && LV.currentTime >= LC[1]) LV.currentTime = LC[0]; }, 10);
+setInterval(() => !$('#choose').hidden && !$('#edit').hidden && fetch('/inv').then(r => r.json()).then(r => { $('#bestb').textContent = `Best found${r.err ? ' · stopped' : r.total ? ` · ${r.done}/${r.total}` : ''}`; $('#bestb').title = searched(r); }).catch(() => {}), 3000);
 $('#gsel').onclick = $('#lsel').onclick = () => use(hi); $('#lx').onclick = unlook; $('#gx').onclick = () => { ungrid(); ui(!pend, !!pend); };
 // ---- Slide: a window as long as the shot, slid along the video's frame strip; Play plays just the window under the reel's audio; the score is for reference only
 const SV = $('#sv'), AU = new Audio(), clamp = st => Math.max(0, Math.min(W.dur - W.len - 0.05, st)); let W = null, sbusy = false;
