@@ -719,7 +719,7 @@ def inventory(reel, stop, old=None):  # every video in random order, scored a se
                     for e in lst[INVENTORY["per_cut"]:]: (pics / e["img"]).unlink(missing_ok=True)
                     del lst[INVENTORY["per_cut"]:]
             rd and rd.cap and rd.cap.release(); inv["done"].append(str(v)); (tmp := f.with_suffix(".part")).write_text(json.dumps(inv)); tmp.replace(f)  # whole, then in place
-            INV.update(done=len(pool), total=len(pool))
+        INV.update(done=len(pool), total=len(pool))
     except Exception as e: traceback.print_exc(); INV["err"] = last(e)
 
 
