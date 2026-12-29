@@ -31,7 +31,9 @@ LAION_HEAD = "https://github.com/LAION-AI/aesthetic-predictor/raw/main/sa_0_4_vi
 ESRGAN = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-"  # + x4v3.pth (denoises) / wdn-x4v3.pth (keeps the noise); BSD-3
 RIFE = "https://github.com/Fannovel16/ComfyUI-Frame-Interpolation/releases/download/models/rife426.pth"  # RIFE 4.26 (Practical-RIFE, MIT): Make 4K's in-between frames
 TEXTDET = "https://huggingface.co/opencv/text_detection_ppocr/resolve/main/text_detection_en_ppocrv3_2023may.onnx"  # PP-OCRv3 text detector (OpenCV zoo, Apache-2.0): finds the template's on-video text
-K4 = {"denoise": 0.3, "ai": 0.6, "grain": 3, "crf": 16}  # Make 4K's AI version: Real-ESRGAN denoise 0..1 (low keeps texture), AI share of the blend with the plain upscale, grain strength, x264 quality
+K4 = {"denoise": 0.3, "ai": 0.6, "grain": 3, "crf": 16, "fps": 120}  # Make 4K's AI version: Real-ESRGAN denoise 0..1 (low keeps texture), AI share of the blend with the plain upscale, grain strength, x264 quality, frame rate
+SPEEDS = {"Normal": [1], "0.5x": [0.5], "2x": [2], "Montage": [2.5, 2.5, 0.6, 0.6, 2.5, 2.5, 0.6, 0.6, 0.6], "Hero": [1, 1, 1, 0.25, 0.25, 0.25, 1, 1, 1],  # a shot's speed: its speed from first
+          "Bullet": [2.5, 2.5, 2.5, 0.2, 0.2, 0.2, 2.5, 2.5, 2.5], "Jump cut": [0.6, 0.6, 0.6, 0.6, 0.6, 0.6, 3, 3, 3], "Flash in": [4, 2, 1, 1, 1, 1, 1, 1, 1], "Flash out": [1, 1, 1, 1, 1, 1, 1, 2, 4]}  # to last frame, evenly spaced (straight lines between)
 SEEDVR2 = "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/archive/refs/heads/main.zip"  # SeedVR2 (ByteDance) through numz's runner, both Apache-2.0: Make 4K's _4k_seedvr2; its weights come from Hugging Face
 SV = {"dit": "seedvr2_ema_3b-Q8_0.gguf", "batch": 5, "res": (2160, 1440, 1080)}  # the 3B model, 8-bit (fits 16 GB), frames looked at together (4n+1), short side of its output (the next one when out of memory)
 SV_NEED = {"diffusers": "diffusers==0.43.0", "gguf": "gguf==0.19.0", "peft": "peft==0.22.0", "rotary_embedding_torch": "rotary-embedding-torch==0.9.2", "omegaconf": "omegaconf==2.4.0",
@@ -87,11 +89,23 @@ def describe(path):  # a video as seen: rotation and pixel aspect applied; fps, 
             "duration_s": round(float(v.get("duration") or info["format"].get("duration") or 0), 3), "hdr": v.get("color_transfer") in ("arib-std-b67", "smpte2084")}
 
 
-def normalise(m, fps, W=1080, H=1920):  # the frame as the reel shows it: HDR -> SDR, square pixels, constant fps, cover W x H, centre crop
+def normalise(m, fps, W=1080, H=1920, pts=""):  # the frame as the reel shows it: HDR -> SDR, square pixels, (pts: retimed to a speed), constant fps, cover W x H, centre crop
     tm = [f"zscale=tin={m['transfer']}:min=bt2020nc:pin=bt2020:rin=tv:t=linear:npl=100", "format=gbrpf32le",
           "tonemap=hable:desat=0", "zscale=t=bt709:m=bt709:r=tv"] if m["hdr"] else []
     sq = ["scale='trunc(iw*sar/2)*2':ih", "setsar=1"] if abs(m["sar"] - 1) >= 0.01 else []
-    return tm + sq + ["setpts=PTS-STARTPTS", f"fps={fps}", f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos", f"crop={W}:{H}", "setsar=1", "format=yuv420p"]
+    return tm + sq + ["setpts=PTS-STARTPTS", *filter(None, [pts]), f"fps={fps}", f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos", f"crop={W}:{H}", "setsar=1", "format=yuv420p"]
+
+
+def remap(speed, L, t):  # seconds into the clip shown at times t (0..L) of a shot L s long at a speed (remap(speed, L, L): the footage it uses)
+    g = np.linspace(0, 1, 401); v = np.interp(g, np.linspace(0, 1, len(c := SPEEDS.get(speed, [1]))), c)
+    return np.interp(np.asarray(t) / max(L, 1e-9), g, np.concatenate([[0], np.cumsum(v[1:] + v[:-1])]) * L / 800)
+
+
+def need(s, fps): L = (s["end_f"] - s["start_f"]) / fps; return float(remap(s.get("speed"), L, L))  # seconds of footage a shot uses at its speed
+def retime(speed, L):  # the setpts filter for a shot L s long at a speed: each frame moved to the time its curve shows it at (the fps filter then picks the nearest frame)
+    if SPEEDS.get(speed, [1]) == [1]: return ""
+    t = np.linspace(0, L, 41); s = remap(speed, L, t)
+    return "setpts='(" + "+".join(f"{(b - a) / (y - x):.6f}*clip(T-{x:.6f},0,{y - x:.6f})" for a, b, x, y in zip(t, t[1:], s, s[1:])) + ")/TB'"
 
 
 # ---------------------------------------------------------------- the template: download + cuts
@@ -537,7 +551,7 @@ def search(vids, length, tries, thr, rnd, label, keys):  # videos in the given o
 
 def render(plan, fps, out, audio, a0=0.0, crf=18):  # one ffmpeg call: each clip from its start, exactly its frames, under the audio from a0 (crf 0: lossless)
     n = lambda p: p["end_f"] - p["start_f"]; t0 = time.time()
-    graph = "".join(f"[{i}:v]{','.join(normalise(probe_video(Path(p['src'])), fps))},tpad=stop_mode=clone:stop={n(p)},"
+    graph = "".join(f"[{i}:v]{','.join(normalise(probe_video(Path(p['src'])), fps, pts=retime(p.get('speed'), n(p) / fps)))},tpad=stop_mode=clone:stop={n(p)},"
                     f"trim=end_frame={n(p)},setpts=PTS-STARTPTS[v{i}];" for i, p in enumerate(plan))
     (gf := out.with_suffix(".graph.txt")).write_text(graph + "".join(f"[v{i}]" for i in range(len(plan))) + f"concat=n={len(plan)}:v=1:a=0[v]")
     ff([*sum([["-ss", f"{p['start']:.3f}", "-i", p["src"]] for p in plan], []), "-ss", f"{a0:.4f}", "-t", f"{sum(map(n, plan)) / fps:.4f}",
@@ -552,16 +566,16 @@ def publish(d, data, out):  # the reel's .json + a viewer page that also works o
     S.update(reel=f"{d.name}/{out.name}", data=data, dir=d); save_stats(); return f"/t/{d.name}/{view.name}"
 
 
-def build(link, folder, tries, threshold, keys=("current",), seed=None):
+def build(link, folder, tries, threshold, keys=("current",), seed=None, speed="Normal"):  # speed: the whole reel's, every shot at it (a shot can have its own later)
     busy("Getting the template"); d, T = template(link); pool = videos(folder)
     if not pool: raise RuntimeError(f"no videos in {folder}")
-    keys = models(list(keys)); rnd = random.Random(seed); plan = []
+    keys = models(list(keys)); rnd = random.Random(seed); plan = []; sp = {"speed": speed} if speed in SPEEDS and speed != "Normal" else {}
     for k, s in enumerate(T["shots"]):
         for r in S["readers"].values(): r.cap and r.cap.release()  # previous shot's cv2 caps hold ffmpeg decoder threads; free them before this shot's search probes fresh videos
         S["readers"].clear(); S["metas"].clear()
-        plan.append({**s, **search(order(pool, rnd), (s["end_f"] - s["start_f"]) / T["fps"], tries, threshold, rnd, f"Shot {k + 1} of {len(T['shots'])}", keys)})
+        plan.append({**s, **sp, **search(order(pool, rnd), need({**s, **sp}, T["fps"]), tries, threshold, rnd, f"Shot {k + 1} of {len(T['shots'])}", keys)})
     busy("Rendering"); out = d / f"reel_{stamp()}.mp4"; render(plan, T["fps"], out, d / "audio.wav")
-    url = publish(d, {**T, "video": out.name, "shots": plan, "template": d.name, "folder": str(folder), "tries": tries, "threshold": threshold, "models": keys}, out)
+    url = publish(d, {**T, "video": out.name, "shots": plan, "template": d.name, "folder": str(folder), "tries": tries, "threshold": threshold, "models": keys, **sp}, out)
     state.update(stage="done", url=url, path=str(out)); return out
 
 
@@ -570,11 +584,11 @@ def editing(reel):  # the reel being edited (its .json is reloaded after a resta
     return S["data"], S["dir"]
 
 
-def replace(reel, i, mode, path="", seed=None, start=0.0):  # 5 delta-stratified candidates for shot i: same = 5 moments in one video; random = 5 videos across ordering; slide = the moment you picked
+def replace(reel, i, mode, path="", seed=None, start=0.0, speed="Normal"):  # 5 delta-stratified candidates for shot i at a speed: same = 5 moments in one video; random = 5 videos across ordering; slide = the moment you picked
     for r in S["readers"].values(): r.cap and r.cap.release()  # the previous replace's cv2 caps hold ffmpeg decoder threads; free them before probing fresh videos
-    S["readers"].clear(); S["metas"].clear()  # + the template's own clip for the shot, last (original: only that one)
-    data, d = editing(reel); s = {k: x for k, x in data["shots"][i].items() if k != "orig"}; rnd = random.Random(seed); fps = data["fps"]
-    L = (s["end_f"] - s["start_f"]) / fps; tries, thr = data.get("tries", TRIES), data["threshold"]
+    S["readers"].clear(); S["metas"].clear()  # + the template's own clip for the shot, last (original: only that one, at the template's own timing)
+    data, d = editing(reel); s = {k: x for k, x in data["shots"][i].items() if k not in ("orig", "want", "speed")} | ({"speed": speed} if speed in SPEEDS and speed != "Normal" else {})
+    rnd = random.Random(seed); fps = data["fps"]; L = need(s, fps); tries, thr = data.get("tries", TRIES), data["threshold"]
     keys = models(data.get("models", ["current"])); cands = []
     if mode == "path":
         p = Path(path.strip().strip('"'))
@@ -599,7 +613,7 @@ def replace(reel, i, mode, path="", seed=None, start=0.0):  # 5 delta-stratified
             try: cands.append({**s, **search(vids, L, tries, thr, rnd, f"Shot {i + 1} · tab {k + 1}/5", keys)})
             except RuntimeError: pass
     if not cands and mode != "original": raise RuntimeError(f"no usable video longer than {L:.2f} s")
-    probe_video(o := d / "video.mp4"); cands.append({**s, "src": str(o), **rate(o, max(0, round((s["start_f"] - 0.25) / fps, 3)), max(L, 0.5), keys), "low": False, "orig": True})  # a quarter frame early: lands on its first frame
+    probe_video(o := d / "video.mp4"); s.pop("speed", None); cands.append({**s, "src": str(o), **rate(o, max(0, round((s["start_f"] - 0.25) / fps, 3)), max(need(s, fps), 0.5), keys), "low": False, "orig": True})  # a quarter frame early: lands on its first frame
     (d / "previews").mkdir(exist_ok=True)
     for k, c in enumerate(cands):
         busy(f"Rendering {k + 1}/{len(cands)}"); out = d / "previews" / f"shot{i + 1}_tab{k + 1}_{stamp()}.mp4"
@@ -611,11 +625,11 @@ def tkey(p): st = p.stat(); return hashlib.sha1(f"{p}|{st.st_size}|{st.st_mtime_
 def tile(f): return {"img": f"/tc/{f.name}", "dur": float(f.stem.split("_")[1])} if f else {"img": None, "dur": None}  # None: unreadable
 
 
-def grid(reel, i):  # Choose a video: every video in the footage folder by file name (a phone's shooting order, across subfolders), icons already made, the shot's own video
+def grid(reel, i, speed=None):  # Choose a video: every video in the footage folder by file name (a phone's shooting order, across subfolders), icons already made, the shot's own video
     data, d = editing(reel); s = data["shots"][i]; have = {f.name.split("_")[0]: f for f in THUMBS.glob("*_*.jpg")}
     S["grid"] = sorted((p.resolve() for p in videos(data["folder"])), key=lambda p: (p.name.lower(), str(p).lower()))
     return {"tiles": [{"name": p.name, "path": str(p), **(tile(f) if (f := have.get(tkey(p))) else {})} for p in S["grid"]],
-            "cur": next((k for k, p in enumerate(S["grid"]) if p == Path(s["src"]).resolve()), -1), "need": max((s["end_f"] - s["start_f"]) / data["fps"], 0.5) + 0.2}
+            "cur": next((k for k, p in enumerate(S["grid"]) if p == Path(s["src"]).resolve()), -1), "need": max(need({**s, "speed": speed}, data["fps"]), 0.5) + 0.2}
 
 
 def thumb(p):  # the first frame at 480 px + the length, cached in THUMBS. OpenCV's built-in FFmpeg, in-process (~0.15 s; an ffmpeg launch costs ~5 s on Windows), else the ffmpeg command
@@ -646,20 +660,20 @@ def strip(p, n=16):  # Slide's timeline: n frames evenly across the video, centr
     return out
 
 
-def slide(reel, i, k):  # Slide: the video (grid tile k, or the shot's own when k < 0), its strip and length, the shot's length, where the window starts
+def slide(reel, i, k, speed=None):  # Slide: the video (grid tile k, or the shot's own when k < 0), its strip and length, the footage the shot uses at the speed and the shot's length, where the window starts
     data, d = editing(reel); s = data["shots"][i]; p = S["slide"] = Path(s["src"]).resolve() if k < 0 else S["grid"][k]
     if not (f := strip(p)): raise RuntimeError(f"can't read {p.name}")
-    return {"name": p.name, "strip": f"/tc/{f.name}", "dur": float(f.stem.split("_")[1]), "len": (s["end_f"] - s["start_f"]) / data["fps"], "start": s["start"] if k < 0 else 0}
+    return {"name": p.name, "strip": f"/tc/{f.name}", "dur": float(f.stem.split("_")[1]), "len": need({**s, "speed": speed}, data["fps"]), "shot": (s["end_f"] - s["start_f"]) / data["fps"], "start": s["start"] if k < 0 else 0}
 
 
-def slide_score(reel, i, start):  # the window's score, for reference only; the models load quietly the first time
+def slide_score(reel, i, start, speed=None):  # the window's score, for reference only; the models load quietly the first time
     data, d = editing(reel); s = data["shots"][i]
     WANT[0] += 1
-    with SCORE: WANT[0] -= 1; keys = models(data.get("models", ["current"]), True); probe_video(S["slide"]); return rate(S["slide"], start, max((s["end_f"] - s["start_f"]) / data["fps"], 0.5), keys)
+    with SCORE: WANT[0] -= 1; keys = models(data.get("models", ["current"]), True); probe_video(S["slide"]); return rate(S["slide"], start, max(need({**s, "speed": speed}, data["fps"]), 0.5), keys)
 
 
 # ---------------------------------------------------------------- Best found: an inventory of the best clips for each shot, found in the background
-def inv_file(data, d): return d / f"inventory_{hashlib.sha1(json.dumps([data['folder'], sorted(data.get('models', ['current'])), [s['end_f'] - s['start_f'] for s in data['shots']]]).encode()).hexdigest()[:10]}.json"
+def inv_file(data, d): return d / f"inventory_{hashlib.sha1(json.dumps([2, data['folder'], sorted(data.get('models', ['current'])), [s['end_f'] - s['start_f'] for s in data['shots']]]).encode()).hexdigest()[:10]}.json"
 
 
 def inv_start(reel):  # the worker for the reel being viewed (one at a time; the next waits for the last to stop: a new version of the reel carries on the same inventory)
@@ -678,23 +692,43 @@ def spots(a, L, per, close):  # start times of the best windows L s long over pe
     return [(float(st[j]), float(sc[j])) for j in keep]
 
 
-def inventory(reel, stop, old=None):  # every video in random order, scored a second at a time (decoding ahead while your jobs have the models), its best spots per shot
-    old and old.join()                # rescored exactly as Replace does, kept in the template folder up to INVENTORY's limits; it carries on where it stopped
+def inventory(reel, stop, old=None):  # every video in random order, scored a second at a time (decoding ahead while your jobs have the models), its best spots per shot at the footage
+    old and old.join()                # the shot's speed uses, rescored exactly as Replace does, kept in the template folder up to INVENTORY's limits; it carries on where it stopped
     import cv2
     try:
-        data = json.loads((TEMPLATES / reel).with_suffix(".json").read_text()); d = (TEMPLATES / reel).parent; keys = data.get("models", ["current"]); f = inv_file(data, d)
-        inv = json.loads(f.read_text()) if f.is_file() else {"done": [], "cuts": [[] for _ in data["shots"]]}; (pics := d / "inventory").mkdir(exist_ok=True)
-        pool = videos(data["folder"]); Ls = [max((s["end_f"] - s["start_f"]) / data["fps"], 0.5) for s in data["shots"]]; n = 30 * 960 * 540 * 3
-        def exact(rd, s, L):  # one window, as rate() scores it: each model after any job of yours waiting for it
-            fr, raw = rd.frames(s, L), {}
-            for k in keys if len(fr) > 1 else []:
-                while WANT[0]: time.sleep(0.05)
-                with SCORE: models([k], True); raw[k] = LOADED[k](fr)
-            return fr, raw
+        data = json.loads((TEMPLATES / reel).with_suffix(".json").read_text()); d = (TEMPLATES / reel).parent; keys = data.get("models", ["current"]); f = inv_file(data, d); comb = scorer(keys)
+        inv = json.loads(f.read_text()) if f.is_file() else {"done": [], "secs": {}, "cuts": [[] for _ in data["shots"]], "lens": [0] * len(data["shots"])}; (pics := d / "inventory").mkdir(exist_ok=True)
+        pool = videos(data["folder"]); Ls = [max(need(s, data["fps"]), 0.5) for s in data["shots"]]; n = 30 * 960 * 540 * 3; rds, metas, memo = {}, {}, {}
+        def exact(v, s, L):  # one window, as rate() scores it (each model after any job of yours waiting for it), once per video, start and length (shots of the same length share it)
+            if (v, s, L) not in memo:
+                rd = rds.get(v) or rds.setdefault(v, Reader(v, metas.get(v) or describe(v))); fr, raw = rd.frames(s, L), {}
+                for k in keys if len(fr) > 1 else []:
+                    while WANT[0]: time.sleep(0.05)
+                    with SCORE: models([k], True); raw[k] = LOADED[k](fr)
+                memo[v, s, L] = (fr[len(fr) // 2] if raw else None, raw)
+            return memo[v, s, L]
+        def offer(i, v, s, guess):  # spot s of video v for shot i: rescored, pictured and listed, when it can make the list
+            if len(lst := inv["cuts"][i]) >= INVENTORY["per_cut"] and guess < min(map(comb, (e["raw"] for e in lst))) - 0.1: return
+            im, raw = exact(v, s, Ls[i])
+            if not raw: return
+            (pics / (img := hashlib.sha1(f"{v}|{s}|{i}".encode()).hexdigest()[:12] + ".jpg")).write_bytes(cv2.imencode(".jpg", cv2.cvtColor(cv2.resize(im, (180, 320)), cv2.COLOR_RGB2BGR))[1].tobytes())
+            lst.append({"src": v, "start": round(s, 3), "raw": raw, "img": img}); lst.sort(key=lambda e: -comb(e["raw"]))
+            for e in lst[INVENTORY["per_cut"]:]: (pics / e["img"]).unlink(missing_ok=True)
+            del lst[INVENTORY["per_cut"]:]
+        def done():  # the videos let go, the inventory saved whole, then in place
+            [r.cap and r.cap.release() for r in rds.values()]; rds.clear(); memo.clear(); (tmp := f.with_suffix(".part")).write_text(json.dumps(inv)); tmp.replace(f)
+        for i, L in enumerate(Ls):  # a shot whose speed changed: its list again from every searched video's seconds, best guesses first
+            if abs(inv["lens"][i] - L) < 1e-3: continue
+            for e in inv["cuts"][i]: (pics / e["img"]).unlink(missing_ok=True)
+            inv["cuts"][i] = []
+            for g, v, s in sorted(((g, v, s) for v, sec in inv["secs"].items() if Path(v).is_file() for s, g in spots(np.array([comb(r) for r in sec]), L, INVENTORY["per_video"], INVENTORY["close"])), reverse=True)[:INVENTORY["per_cut"]]:
+                if stop.is_set(): return
+                offer(i, v, s, g)
+            inv["lens"][i] = L; done()
         for v in order([v for v in pool if str(v) not in inv["done"]], random.Random()):
             INV.update(done=len(set(inv["done"]) & set(map(str, pool))), total=len(pool))
             if stop.is_set(): return
-            try: m = describe(v)
+            try: m = metas[str(v)] = describe(v)
             except Exception: m = None
             p = m and subprocess.Popen([binary("ffmpeg"), "-v", "error", "-i", str(v), "-an", "-vf", ",".join(normalise(m, 30, 540, 960)[:-1]), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
             buf, sec, eof = [], [], not p
@@ -706,33 +740,32 @@ def inventory(reel, stop, old=None):  # every video in random order, scored a se
                 else: time.sleep(0.05)
             p and p.kill()
             if stop.is_set(): return
-            comb = scorer(keys); a = np.array([comb(r) for r in sec]); rd, memo = None, {}  # memo: shots of the same length share a window's score
+            comb = scorer(keys); inv["secs"][str(v)] = sec; a = np.array([comb(r) for r in sec])  # its seconds kept: a new speed finds its spots without reading it again
             for i, L in enumerate(Ls):
-                for s, guess in spots(a, L, INVENTORY["per_video"], INVENTORY["close"]):
-                    lst = inv["cuts"][i]
-                    if len(lst) >= INVENTORY["per_cut"] and guess < min(map(comb, (e["raw"] for e in lst))) - 0.1: continue  # can't make the list
-                    if (s, L) not in memo: rd = rd or Reader(v, m); fr, raw = exact(rd, s, L); memo[s, L] = (fr[len(fr) // 2] if raw else None, raw)
-                    im, raw = memo[s, L]
-                    if not raw: continue
-                    (pics / (img := hashlib.sha1(f"{v}|{s}|{i}".encode()).hexdigest()[:12] + ".jpg")).write_bytes(cv2.imencode(".jpg", cv2.cvtColor(cv2.resize(im, (180, 320)), cv2.COLOR_RGB2BGR))[1].tobytes())
-                    lst.append({"src": str(v), "start": round(s, 3), "raw": raw, "img": img}); lst.sort(key=lambda e: -comb(e["raw"]))
-                    for e in lst[INVENTORY["per_cut"]:]: (pics / e["img"]).unlink(missing_ok=True)
-                    del lst[INVENTORY["per_cut"]:]
-            rd and rd.cap and rd.cap.release(); inv["done"].append(str(v)); (tmp := f.with_suffix(".part")).write_text(json.dumps(inv)); tmp.replace(f)  # whole, then in place
+                for s, guess in spots(a, L, INVENTORY["per_video"], INVENTORY["close"]): offer(i, str(v), s, guess)
+            inv["done"].append(str(v)); done()
         INV.update(done=len(pool), total=len(pool))
     except Exception as e: traceback.print_exc(); INV["err"] = last(e)
 
 
-def best(reel, i):  # Best found's list for shot i: every clip found so far, best first (scored afresh; clips whose video is gone drop out), for the grid
-    data, d = editing(reel); s = data["shots"][i]; L = (s["end_f"] - s["start_f"]) / data["fps"]; comb = scorer(data.get("models", ["current"]))
-    inv = json.loads(f.read_text()) if (f := inv_file(data, d)).is_file() else {"cuts": [[] for _ in data["shots"]]}
-    es = sorted(([comb(e["raw"]), e] for e in inv["cuts"][i] if Path(e["src"]).is_file()), key=lambda x: -x[0]); S["grid"] = [Path(e["src"]) for _, e in es]
-    return {"tiles": [{"name": Path(e["src"]).name, "path": e["src"], "start": e["start"], "len": L, "dur": L, "score": sc, "img": f"/t/{d.name}/inventory/{e['img']}"} for sc, e in es],
+def best(reel, i, speed=None):  # Best found's list for shot i at a speed: every clip found so far, best first (scored afresh; clips whose video is gone drop out), for the grid
+    data, d = editing(reel); s = data["shots"][i]; L = max(need({**s, "speed": speed}, data["fps"]), 0.5); comb = scorer(data.get("models", ["current"]))  # (a speed not kept yet: rough
+    inv = json.loads(f.read_text()) if (f := inv_file(data, d)).is_file() else {"secs": {}, "cuts": [[] for _ in data["shots"]], "lens": [0] * len(data["shots"])}  # scores from the seconds)
+    es = [(comb(e["raw"]), e) for e in inv["cuts"][i]] if abs(inv["lens"][i] - L) < 1e-3 else [(g, {"src": v, "start": round(st, 3)}) for v, sec in inv["secs"].items()
+                                                                                                  for st, g in spots(np.array([comb(r) for r in sec]), L, INVENTORY["per_video"], INVENTORY["close"])]
+    es = sorted((x for x in es if Path(x[1]["src"]).is_file()), key=lambda x: -x[0])[:INVENTORY["per_cut"]]; S["grid"] = [Path(e["src"]) for _, e in es]
+    return {"tiles": [{"name": Path(e["src"]).name, "path": e["src"], "start": e["start"], "len": L, "score": sc, **({"dur": L, "img": f"/t/{d.name}/inventory/{e['img']}"} if "img" in e else {"rough": True})} for sc, e in es],
             "cur": next((k for k, (_, e) in enumerate(es) if e["src"] == s["src"] and abs(e["start"] - s["start"]) < 0.05), -1), "need": 0, **{k: INV.get(k) for k in ("done", "total", "err")}}
 
 
 def keep(tab=0):  # the selected tab's clip becomes the shot's clip, and the reel is re-rendered with it right away
     reel, i, cs = S.pop("pending"); data, d = editing(reel); data["shots"][i] = {k: x for k, x in cs[tab].items() if k != "preview"}; return save(reel)
+
+
+def speed_all(reel, speed):  # Whole reel: the reel's speed; every shot not at it waits for a clip at it (marked; its clip plays as before until you keep one); the first such shot
+    data, d = editing(reel); data.pop("speed", None); speed != "Normal" and data.update(speed=speed)
+    for s in data["shots"]: s.pop("want", None); (s.get("speed") or "Normal") != speed and s.update(want=speed)
+    (TEMPLATES / reel).with_suffix(".json").write_text(json.dumps(data, indent=1)); return {"first": next((i for i, s in enumerate(data["shots"]) if "want" in s), -1)}
 
 
 def save(reel):  # a new version of the reel (earlier versions are kept)
@@ -806,23 +839,20 @@ def rife():  # RIFE 4.26 (Practical-RIFE's IFNet_HDv3): net(a, b, t) = the frame
     w = {k.removeprefix("module."): v for k, v in torch.load(f, map_location="cpu").items()}; net = Net(); net.load_state_dict({k: w[k] for k in net.state_dict()}); return net.eval()
 
 
-def make4k(reel, text=False, sv4=False):  # Make 4K: a lossless 1080p render from your original videos (same cuts, 60 fps at least), then 2160x3840 (text: with the on-video text), next to Save reel's files:
-    import cv2, torch  # _4k_ai_smooth (Real-ESRGAN 2x blended with lanczos, light grain, RIFE's in-between frames where a slower clip repeats one), then, sv4 (+ SeedVR2 ticked), _4k_seedvr2 (SeedVR2 on the same smooth frames, shot by shot). The Mac's GPU when there is one
-    data, d = editing(reel); src = d / data["video"]; out = Path(data["folder"]) / OUTPUT / src.stem; out.mkdir(parents=True, exist_ok=True); fps = max(data["fps"], 60)
+def make4k(reel, text=False, sv4=False):  # Make 4K: each shot from its original video at 120 fps, then 2160x3840 (text: with the on-video text), next to Save reel's files: _4k_ai_smooth (each frame is the
+    import cv2, torch  # moment its speed shows: the video's own frame, else RIFE's in-between one; a sped-up stretch blends the frames it passes; Real-ESRGAN 2x blended with lanczos, light grain),
+    # then, sv4 (+ SeedVR2 ticked), _4k_seedvr2 (SeedVR2 on the same smooth frames, shot by shot). The Mac's GPU when there is one
+    data, d = editing(reel); src = d / data["video"]; out = Path(data["folder"]) / OUTPUT / src.stem; out.mkdir(parents=True, exist_ok=True); fps = K4["fps"]
     shots = [{**s, "start_f": round(s["start_f"] * fps / data["fps"]), "end_f": round(s["end_f"] * fps / data["fps"])} for s in data["shots"]]  # the cuts at that rate
-    busy("4K: a lossless 1080p render from your videos"); tmp = d / f"{src.stem}_4k_master.mp4"; render(shots, fps, tmp, d / "audio.wav", crf=0)
-    c = next(s for s in probe(tmp)["streams"] if s["codec_type"] == "video")  # its colour tags, kept on both 4K files
-    col = [x for k, o in (("color_range", "-color_range"), ("color_space", "-colorspace"), ("color_primaries", "-color_primaries"), ("color_transfer", "-color_trc")) if c.get(k) not in (None, "unknown") for x in (o, c[k])]
-    enc = lambda name: ["-c:v", "libx264", "-crf", K4["crf"], "-preset", "medium", "-pix_fmt", "yuv420p", *col, "-c:a", "copy", "-movflags", "+faststart", out / f"{src.stem}_{name}.mp4"]
+    enc = lambda name: ["-c:v", "libx264", "-crf", K4["crf"], "-preset", "medium", "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out / f"{src.stem}_{name}.mp4"]
     dev = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"; half = dev != "cpu"
     busy("4K (AI): loading Real-ESRGAN and RIFE"); net = esrgan().to(dev); net = net.half() if half else net; mid = rife().to(dev)
     n = sum(lens := [s["end_f"] - s["start_f"] for s in shots]); cuts = set(np.cumsum(lens).tolist())  # each shot's first frame
-    rgb = f"scale=out_color_matrix={ {'bt470bg': 'bt470'}.get(c.get('color_space'), c.get('color_space') or 'bt709')}:out_range={c.get('color_range') or 'tv'},format=yuv420p,noise=alls={K4['grain']}:allf=t,setparams=" + ":".join(  # raw RGB carries no colour tags: set them
-        f"{p}={c[k]}" for k, p in (("color_range", "range"), ("color_primaries", "color_primaries"), ("color_transfer", "color_trc"), ("color_space", "colorspace")) if c.get(k) not in (None, "unknown"))
-    dec = subprocess.Popen([binary("ffmpeg"), "-v", "error", "-i", str(tmp), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+    rgb = f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,noise=alls={K4['grain']}:allf=t,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"  # raw RGB carries no colour tags: set them
     ins, g = burn(d, text, 2160, 3840, 2, post=rgb); (gf := d / "text.graph.txt").write_text(g); sv = d / "seedvr2"; shutil.rmtree(sv, ignore_errors=True); sv4 and (sv / "in").mkdir(parents=True)
     raw = lambda s, *a: subprocess.Popen([binary("ffmpeg"), "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", s, "-r", str(fps), "-i", "-", *map(str, a)], stdin=subprocess.PIPE)
-    outs = [raw("2160x3840", "-i", tmp, *ins, "-/filter_complex", gf, "-map", "[v]", "-map", "1:a", *enc("4k_ai_smooth"))] + ([  # + (sv4) the smooth frames at 1080p, lossless, one clip per shot: SeedVR2's input
+    outs = [raw("2160x3840", "-t", f"{n / fps:.4f}", "-i", d / "audio.wav", *ins, "-/filter_complex", gf, "-map", "[v]", "-map", "1:a", *enc("4k_ai_smooth"))] + ([  # + (sv4) the smooth frames at 1080p, lossless, one clip per shot: SeedVR2's input
             raw("1080x1920", "-c:v", "libx264", "-crf", 0, "-pix_fmt", "yuv444p", "-force_key_frames", ",".join(f"{(f - 0.5) / fps:.5f}" for f in sorted(cuts)[:-1]), "-f", "segment",
                 "-segment_frames", ",".join(map(str, sorted(cuts)[:-1])), "-reset_timestamps", 1, sv / "in" / "shot%03d.mp4")] if sv4 else [])
     t0, gpu = time.time(), lambda a: torch.from_numpy(a).to(dev).permute(2, 0, 1)[None].float() / 255
@@ -830,20 +860,25 @@ def make4k(reel, text=False, sv4=False):  # Make 4K: a lossless 1080p render fro
     def up(f):  # a 1080x1920 frame -> its AI 4K one: Real-ESRGAN x4, then exactly half, blended with lanczos
         x = gpu(f); ai = torch.nn.functional.avg_pool2d(net(x.half() if half else x).float(), 2)
         return byte(K4["ai"] * ai + (1 - K4["ai"]) * gpu(cv2.resize(f, (2160, 3840), interpolation=cv2.INTER_LANCZOS4))).tobytes()
-    def flush(nxt):  # prev's repeats become RIFE's frames between prev and nxt (none across a cut: kept as repeats); 1080 wide padded to 1088 for RIFE
-        p = lambda f: torch.nn.functional.pad(gpu(f), (0, 8, 0, 0), mode="replicate")
-        for j in range(1, rep + 1): m = prev[0] if nxt is None else byte(mid(p(prev[0]), p(nxt), j / (rep + 1))[:, :, :, :1080]); outs[0].stdin.write(prev[1] if nxt is None else up(m)); sv4 and outs[1].stdin.write(m.tobytes())
-    prev, rep = None, 0
+    pad, k, dec = lambda f: torch.nn.functional.pad(gpu(f), (0, 8, 0, 0), mode="replicate"), 0, None  # 1080 wide padded to 1088 for RIFE
+    def at(i):  # frame i of the shot's video (its last when the video ends first); only the latest few are kept
+        while (top := max(buf, default=-1)) < i and len(b := dec.stdout.read(6220800)) == 6220800: buf[top + 1] = np.frombuffer(b, np.uint8).reshape(1920, 1080, 3).copy()
+        if not buf: raise RuntimeError(f"4K: can't read {v.name}")
+        return buf.get(i, buf[max(buf)])
     try:
         with torch.no_grad():
-            for k in range(n):
-                if len(b := dec.stdout.read(1080 * 1920 * 3)) < 1080 * 1920 * 3: break
-                f = np.frombuffer(b, np.uint8).reshape(1920, 1080, 3).copy()
-                if prev and k not in cuts and np.array_equal(f, prev[0]): rep += 1; continue  # a repeated frame: a 30 fps clip in a 60 fps reel
-                flush(None if k in cuts else f); y = up(f); outs[0].stdin.write(y); sv4 and outs[1].stdin.write(f.tobytes()); prev, rep = (f, y), 0; left = (time.time() - t0) / (k + 1) * (n - k - 1)
-                busy(f"4K (AI smooth): frame {k + 1} / {n} · about {int(left // 60)} min {int(left % 60):02d} s left")
-            flush(None)
-    finally: [o.stdin.close() for o in outs]; dec.kill(); [o.wait() for o in outs]; tmp.unlink(missing_ok=True); gf.unlink(missing_ok=True)
+            for s, N in zip(shots, lens):  # each shot: its video at its own frame rate, from the clip's start, read as far as the shot needs
+                if not (m := probe_video(v := Path(s["src"]))): raise RuntimeError(f"4K: can't read {v.name}")
+                buf, r = {}, m["fps"] or 30; xs = remap(s.get("speed"), N / fps, np.arange(N + 1) / fps) * r  # the video's frame (a fraction: between two) at each of the shot's frames
+                dec = subprocess.Popen([binary("ffmpeg"), "-v", "error", "-ss", f"{s['start']:.3f}", "-i", str(v), "-an", "-vf", ",".join(normalise(m, r)[:-1]), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+                for j in range(N):
+                    x, dx = xs[j], xs[j + 1] - xs[j]; a = int(x + 0.01)
+                    f = (np.mean([at(i) for i in range(a, int(x + dx + 0.01))], 0).round().astype(np.uint8) if dx > 1.05  # past more than one of its frames per frame: those blended (motion blur)
+                            else at(round(x)) if abs(x - round(x)) < 0.01 else byte(mid(pad(at(a)), pad(at(a + 1)), float(x - a))[:, :, :, :1080]))  # its own frame, else RIFE's at that moment
+                    [buf.pop(i) for i in [i for i in buf if i < a - 1]]; outs[0].stdin.write(up(f)); sv4 and outs[1].stdin.write(f.tobytes()); k += 1; left = (time.time() - t0) / k * (n - k)
+                    busy(f"4K (AI smooth): frame {k} / {n} · about {int(left // 60)} min {int(left % 60):02d} s left")
+                dec.kill()
+    finally: [o.stdin.close() for o in outs]; dec and dec.kill(); [o.wait() for o in outs]; gf.unlink(missing_ok=True)
     if any(o.returncode for o in outs): shutil.rmtree(sv, ignore_errors=True); raise RuntimeError("4K (AI): the encode failed")
     if not sv4: return state.update(stage="exported", folder=str(out), msg="") or out  # + SeedVR2 not ticked: AI smooth only
     try:  # SeedVR2: its runner (downloaded once, its packages installed once), all the shots in one run so the model loads once; its weights download on the first run
@@ -890,12 +925,12 @@ class H(SimpleHTTPRequestHandler):
         try:  # Choose a video: the grid's list, one icon (made on first ask)
             if q[0] == "/caption": return self.reply({"text": caption((TEMPLATES / a["reel"]).parent)})
             if q[0] == "/text": return self.reply(text_status((TEMPLATES / a["reel"]).parent))  # On-video text: its pieces once found
-            if q[0] == "/list": return self.reply(grid(a["reel"], int(a["shot"])))
-            if q[0] == "/best": return self.reply(best(a["reel"], int(a["shot"])))  # Best found: the shot's list; /inv: how far the search is
+            if q[0] == "/list": return self.reply(grid(a["reel"], int(a["shot"]), a.get("speed")))
+            if q[0] == "/best": return self.reply(best(a["reel"], int(a["shot"]), a.get("speed")))  # Best found: the shot's list; /inv: how far the search is
             if q[0] == "/inv": return self.reply({k: INV.get(k) for k in ("done", "total", "err")})
             if q[0] == "/thumb": return self.reply(tile(thumb(S["grid"][int(a["i"])])))
-            if q[0] == "/slide": return self.reply(slide(a["reel"], int(a["shot"]), int(a["i"])))  # Slide: open a video, score a window
-            if q[0] == "/score": return self.reply(slide_score(a["reel"], int(a["shot"]), float(a["start"])))
+            if q[0] == "/slide": return self.reply(slide(a["reel"], int(a["shot"]), int(a["i"]), a.get("speed")))  # Slide: open a video, score a window
+            if q[0] == "/score": return self.reply(slide_score(a["reel"], int(a["shot"]), float(a["start"]), a.get("speed")))
         except Exception as e: traceback.print_exc(); return self.reply({"error": last(e)})
         if q[0] == "/sv": return self.send_file(S["slide"], True)  # the video open in Slide
         if q[0].startswith("/tc/"): return self.send_file(THUMBS / Path(unquote(q[0][4:])).name, True)
@@ -909,9 +944,10 @@ class H(SimpleHTTPRequestHandler):
         if route == "/textdrop" and (t := (TEMPLATES / a["reel"]).parent / "text").is_dir(): (t / "drop.json").write_text(json.dumps([str(p) for p in a["drop"]])); return self.reply({"ok": True})  # a text piece ticked / unticked
         if state["stage"] == "working": return self.reply({"error": "already running"})
         if route == "/keep" and "pending" not in S: return self.reply({"error": "nothing to keep"})
+        if route == "/speedall": return self.reply(speed_all(a["reel"], a["speed"]))
         job = {"/start": lambda: build(a["link"].strip(), Path(a["folder"].strip().strip('"')), int(a["tries"]), float(a["threshold"]),
-                                       [k for k in a.get("models", ["current"]) if k in MODELS] or ["current"]),
-               "/replace": lambda: replace(a["reel"], int(a["shot"]), a["mode"], a.get("path", ""), start=float(a.get("start", 0))), "/keep": lambda: keep(int(a.get("tab", 0))), "/export": lambda: export(a["reel"], bool(a.get("text"))), "/4k": lambda: make4k(a["reel"], bool(a.get("text")), bool(a.get("sv")))}[route]
+                                       [k for k in a.get("models", ["current"]) if k in MODELS] or ["current"], speed=a.get("speed", "Normal")),
+               "/replace": lambda: replace(a["reel"], int(a["shot"]), a["mode"], a.get("path", ""), start=float(a.get("start", 0)), speed=a.get("speed", "Normal")), "/keep": lambda: keep(int(a.get("tab", 0))), "/export": lambda: export(a["reel"], bool(a.get("text"))), "/4k": lambda: make4k(a["reel"], bool(a.get("text")), bool(a.get("sv")))}[route]
         def run():
             WANT[0] += 1  # Best found's worker lets it have the models next
             with SCORE:
@@ -937,7 +973,7 @@ class H(SimpleHTTPRequestHandler):
 PAGE = r"""<!doctype html><meta charset="utf-8"><title>Template reel</title>
 <style>
 body{margin:0;font:14px system-ui,sans-serif;background:#111;color:#eee;display:grid;place-items:center;min-height:100vh} main{width:min(520px,92vw);display:flex;flex-direction:column;gap:16px} h1{font-size:18px;font-weight:600;margin:0}
-label,.f{display:flex;flex-direction:column;gap:5px;color:#aaa;font-size:12px} #choose{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;font-weight:400;text-align:left;padding:9px 11px} summary{color:#777;font-size:11px;cursor:pointer} input[type=text]{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;padding:9px 11px;font-size:14px} input:focus{outline:none;border-color:#e67e22}
+label,.f{display:flex;flex-direction:column;gap:5px;color:#aaa;font-size:12px} #choose{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;font-weight:400;text-align:left;padding:9px 11px} summary{color:#777;font-size:11px;cursor:pointer} input[type=text]{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;padding:9px 11px;font-size:14px} input:focus{outline:none;border-color:#e67e22} select{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;padding:8px 10px;font-size:14px}
 small{color:#777;min-height:15px;font-size:11px} .bad{color:#e74c3c} .ok{color:#8c8} .sl{display:flex;flex-direction:column;gap:3px} .sl .top,.models .top{display:flex;justify-content:space-between;color:#aaa;font-size:12px} .sl b{color:#f5b041;font-weight:600}
 input[type=range]{accent-color:#e67e22;width:100%;margin:2px 0} .ends{display:flex;justify-content:space-between;color:#555;font-size:10px} #eta{color:#ccc;font-size:13px;text-align:center;min-height:18px} #eta b{color:#f5b041}
 .models{display:flex;flex-direction:column;gap:2px} .models a{color:#f5b041;cursor:pointer;font-size:11px} .m{display:grid;grid-template-columns:18px 118px 1fr 74px 52px;gap:6px;align-items:center;font-size:12px;padding:3px 4px;border-radius:6px;cursor:pointer} .m:hover{background:#1b1b1b}
@@ -956,6 +992,7 @@ button{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;border:0;bor
   <div class="ends"><span>1</span><span id="maxT"></span></div><small>How many random moments to try in one video before moving on to another video.</small></div>
 <div class="sl"><div class="top"><span>Threshold</span><b id="thresholdV"></b></div><input type="range" id="threshold" min="0.2" max="0.8" step="0.05">
   <div class="ends"><span>0.20 · any decent clip</span><span>0.80 · only the best</span></div><small>Minimum quality a clip must score: 0.40 ≈ better than 40% of typical clips. Higher looks better but takes longer.</small></div>
+<label>Speed<select id="speed"><!--SPEEDS--></select><small>Every shot plays at it, and its clip is found for it. You can give single shots their own speed later.</small></label>
 <div id="eta"></div>
 <button id="go" disabled>Make my reel</button>
 <div id="prog"><div class="track"><div></div></div><div id="msg"></div></div><div id="err"></div>
@@ -994,7 +1031,7 @@ async function poll() {  // the server's state, twice a second
   $('#err').textContent = s.stage === 'error' ? 'Failed: ' + s.msg : ''; if (tplChanged) eta(); ready(); setTimeout(poll, 500);
 }
 $('#go').onclick = async () => { started = true; $('#err').textContent = '';
-  await fetch('/start', {method: 'POST', body: JSON.stringify({link: $('#link').value, folder: $('#folder').value, tries: $('#tries').value, threshold: $('#threshold').value, models: ticked()})}); };
+  await fetch('/start', {method: 'POST', body: JSON.stringify({link: $('#link').value, folder: $('#folder').value, tries: $('#tries').value, threshold: $('#threshold').value, models: ticked(), speed: $('#speed').value})}); };
 fetch('/status').then(r => r.json()).then(s => { $('#tries').max = s.max_tries; $('#maxT').textContent = s.max_tries;
   $('#tries').value = s.tries; $('#threshold').value = s.threshold; eta(); poll(); });
 </script>
@@ -1005,7 +1042,7 @@ VIEW = r"""<!doctype html><meta charset="utf-8"><title>Template reel</title>
 body{margin:0;font:14px system-ui,sans-serif;background:#111;color:#eee;display:flex;flex-direction:column;gap:8px;padding:12px;height:100vh;box-sizing:border-box} [hidden]{display:none!important}
 #bar{position:relative;display:flex;flex:none;width:min(560px,100%);height:14px;margin:4px auto 0;border-radius:7px;overflow:hidden;cursor:pointer;background:#222} #bar div:hover{background:#3a4a5e}
 #bar div{min-width:0;overflow:hidden;box-shadow:inset -2px 0 #111;font-size:9px;line-height:14px;text-align:center;color:#9ab;background:#2a3442;transition:background .15s} #bar div.on{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;font-weight:600}
-#bar div.unsure{box-shadow:inset -2px 0 #e74c3c} #bar div.low{background:#5a2626;color:#f99} /* shadows, not borders: borders would add width and skew the time scale */ #head{position:absolute;top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 6px #fff;pointer-events:none}
+#bar div.unsure{box-shadow:inset -2px 0 #e74c3c} #bar div.low{background:#5a2626;color:#f99} #bar div.want{background:repeating-linear-gradient(135deg,#2a3442 0 4px,#6a4a1a 4px 8px)} select{background:#1e1e1e;color:#ddd;border:1px solid #333;border-radius:12px;padding:3px 8px;font-size:12px} /* shadows, not borders: borders would add width and skew the time scale */ #head{position:absolute;top:0;bottom:0;width:2px;background:#fff;box-shadow:0 0 6px #fff;pointer-events:none}
 #ctl,#edit{display:flex;flex:none;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;font-size:12px} button{background:#1e1e1e;color:#ddd;border:1px solid #333;border-radius:12px;padding:3px 12px;font-size:12px;cursor:pointer} button:hover{background:#2a2a2a}
 button:disabled{opacity:.4;cursor:default} button.hot{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;border-color:transparent;font-weight:600} #edit input{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:12px;padding:3px 10px;font-size:12px;width:280px}
 #info{color:#888;width:100%;text-align:center} #info .q,.cap .q{color:#e74c3c} #msg{color:#aaa} #stage{flex:1;min-height:0;display:flex;gap:16px;justify-content:center} .cap{font-size:12px;color:#aaa;display:flex;gap:8px;align-items:center} .cap b{color:#eee} #R .cap b{color:#f5b041}
@@ -1026,10 +1063,11 @@ figure{margin:0;flex:1;min-width:0;display:flex;flex-direction:column;align-item
 <div id="bar"><span id="head"></span></div>
 <div id="ctl"><button id="prev">◀ Prev</button><button id="play">Play shot</button><button id="next">Next ▶</button>
 <label><input type="checkbox" id="loop" checked> Loop shot</label><button id="all">Play whole reel</button><button id="rep" hidden>Replace clip</button>
+<select id="spd" hidden title="This shot's speed: pick one, then a clip for it (Original keeps the template's own timing)"><!--SPEEDS--></select><button id="spall" hidden title="Make this the whole reel's speed: every shot not at it then needs a clip for it, picked by you shot by shot (marked on the bar; it plays as before until you keep one)">Whole reel</button>
 <button id="export" class="hot" hidden>Save reel</button><button id="capt" hidden title="The template post's caption, to paste under your reel (Save reel also writes it as caption.txt)">Copy caption</button><label id="txl" hidden title="The template's own on-video text: same font, place and timing. Only shows or hides it; Save reel and Make 4K follow this box and the pieces ticked in the list on the right">
 <input type="checkbox" id="tx" checked> <span id="txn">On-video text</span></label>
 <label id="seedl" hidden title="Make 4K also makes a SeedVR2 4K version after AI smooth: experimental; on a Mac it can take hours"><input type="checkbox" id="seed" autocomplete="off"> + SeedVR2</label>
-<button id="k4" hidden title="From your original videos: a 4K AI smooth version (60 fps), next to Save reel's files (Mac: ~30-50 min)">Make 4K</button><span id="info"></span></div>
+<button id="k4" hidden title="From your original videos: a 4K AI smooth version (120 fps, each shot at its speed), next to Save reel's files (Mac: ~1-1.5 h)">Make 4K</button><span id="info"></span></div>
 <div id="edit" hidden><span id="choose"><button data-m="same">Same video</button><button id="slideSame">Slide same video</button><button data-m="random">Random video</button><button id="bestb" title="Every clip found so far for this shot, best first: your videos are searched in the background while the reel is open">Best found</button><button class="browse">Choose a video</button>
   <button data-m="original" title="The template's own clip for this shot (its on-video text and any watermark are in it)">Original</button><button id="x">✕</button></span>
   <span id="msg"></span><span id="decide" hidden><button id="keep" class="hot">Keep new</button><button id="againSame">Try again: same video</button>
@@ -1051,7 +1089,7 @@ const fmt = s => `${Math.floor(s / 60)}:${(s % 60).toFixed(2).padStart(5, '0')}`
 const seek = f => P.currentTime = T(f + 0.5);  // middle of frame f: never lands on its neighbour
 let cur = 0, whole = false, pend = null; P.src = D.video;
 D.shots.forEach((s, i) => $('#bar').insertAdjacentHTML('beforeend',  // cuts[i] ends shot i
-  `<div style="flex:${s.len_s}" class="${D.cuts[i] && !D.cuts[i].sure ? 'unsure' : ''} ${s.low ? 'low' : ''}" title="Shot ${i + 1}: ${fmt(T(s.start_f))} - ${fmt(T(s.end_f))}">${i + 1}</div>`));
+  `<div style="flex:${s.len_s}" class="${D.cuts[i] && !D.cuts[i].sure ? 'unsure' : ''} ${s.low ? 'low' : ''} ${s.want ? 'want' : ''}" title="Shot ${i + 1}: ${fmt(T(s.start_f))} - ${fmt(T(s.end_f))}${s.want ? ` · needs a clip at ${s.want}` : ''}">${i + 1}</div>`));
 const segs = [...document.querySelectorAll('#bar div')], mark = k => segs.forEach((t, j) => t.classList.toggle('on', j === k));
 const looping = () => $(pend ? '#lloop' : '#loop').checked;  // while comparing, each side has its own Loop
 // Keep playback inside the shot: on its last frame, stop there (or loop back to its first frame).
@@ -1097,12 +1135,15 @@ $('#tx').onchange = () => { try { localStorage[txKey] = $('#tx').checked ? 'on' 
 function pick(i, play = true) {
   cur = Math.max(0, Math.min(D.shots.length - 1, i)); whole = false; const s = D.shots[cur], c = D.cuts[cur - 1];
   seek(s.start_f); if (play) P.play().catch(() => {}); mark(cur);
-  $('#info').innerHTML = `Shot ${cur + 1} of ${D.shots.length}: ${fmt(T(s.start_f))} - ${fmt(T(s.end_f))} · ${s.len_s.toFixed(2)} s · frames ${s.start_f}-${s.end_f - 1}`
+  $('#info').innerHTML = `Shot ${cur + 1} of ${D.shots.length}: ${fmt(T(s.start_f))} - ${fmt(T(s.end_f))} · ${s.len_s.toFixed(2)} s · frames ${s.start_f}-${s.end_f - 1} · reel speed ${D.speed || 'Normal'}`
     + (c ? ` · <span class="${c.sure ? '' : 'q'}">cut ${c.sure ? '' : '(unsure) '}by ${c.by.join('+')}</span>` : '')
-    + (s.src ? `<br>from ${name(s)} @ ${fmt(s.start)} · score ${s.score.toFixed(2)}${s.low ? ' <span class="q">(low: best found)</span>' : ''}`
+    + (s.src ? `<br>from ${name(s)} @ ${fmt(s.start)}${s.speed ? ` · ${s.speed}` : ''} · score ${s.score.toFixed(2)}${s.low ? ' <span class="q">(low: best found)</span>' : ''}`
       + (s.scores && Object.keys(s.scores).length > 1 ? ` (${Object.entries(s.scores).map(([k, v]) => `${k} ${v.toFixed(2)}`).join(' · ')})` : '') : '');
-  $('#lcap').innerHTML = s.src ? ` ${name(s)} @ ${fmt(s.start)} · ${s.score.toFixed(2)}` : ''; $('#choose [data-m=same]').disabled = $('#slideSame').disabled = !!s.orig;  // "same video" of the original: the template itself
+  $('#lcap').innerHTML = s.src ? ` ${name(s)} @ ${fmt(s.start)}${s.speed ? ` · ${s.speed}` : ''} · ${s.score.toFixed(2)}` : ''; $('#choose [data-m=same]').disabled = $('#slideSame').disabled = !!s.orig;  // "same video" of the original: the template itself
+  spd0(); if (s.want && !pend && !$('#rep').hidden) ui(true, false, `Shot ${cur + 1} needs a clip at ${s.want}`);  // All shots: a shot still waiting opens Replace
 }
+const spd0 = () => $('#spd').value = D.shots[cur].want || D.shots[cur].speed || 'Normal', sp = () => encodeURIComponent($('#spd').value);  // the speed the next clip is found for
+$('#spd').onchange = () => ui(true, false, `Shot ${cur + 1} at ${$('#spd').value}: find a clip for it`);
 $('#bar').onclick = e => { if (pend) return; const x = (e.clientX - $('#bar').getBoundingClientRect().left) / $('#bar').clientWidth * D.frames;
   pick(D.shots.findIndex(s => x < s.end_f)); };
 $('#prev').onclick = () => !pend && pick(cur - 1); $('#next').onclick = () => !pend && pick(cur + 1); $('#play').onclick = () => pick(cur);
@@ -1118,23 +1159,23 @@ onkeydown = e => { const f = keys()[e.key.length === 1 ? e.key.toLowerCase() : e
 const post = (u, b) => fetch(u, {method: 'POST', body: JSON.stringify(b)}).then(r => r.json()), reel = `${D.template}/${D.video}`;
 const ui = (choose, decide, msg = '') => { $('#edit').hidden = !(choose || decide || msg); $('#choose').hidden = !choose; $('#decide').hidden = !decide; $('#msg').textContent = msg; };
 function compare(p) {  // current clip on the left (never touched here), 5 proposals on the right as tabs; null closes the split
-  pend = p; $('#R').hidden = !p; $('#L .cap').hidden = !p; if (!p) return Q.removeAttribute('src'), Q.load();
+  pend = p; $('#R').hidden = !p; $('#L .cap').hidden = !p; $('#spd').disabled = $('#spall').disabled = !!p; if (!p) return Q.removeAttribute('src'), Q.load();
   $('#tabs').hidden = p.cs.length <= 1; $('#tabs').innerHTML = p.cs.map((c, j) => `<span class="tab" data-i="${j}">${c.orig ? 'Original' : j + 1}${c.low ? '<span class="lo">*</span>' : ''}</span>`).join("");
   document.querySelectorAll('#tabs .tab').forEach(t => t.onclick = () => { pend.tab = +t.dataset.i; show(); });
   show(); ui(false, true);
 }
 function show() {
   const c = pend.cs[pend.tab]; Q.src = c.preview; Q.muted = P.muted; Q.loop = $('#rloop').checked; $('#againSame').disabled = !!c.orig;
-  $('#rcap').innerHTML = ` ${name(c)} @ ${fmt(c.start)} · ${c.score.toFixed(2)}${c.low ? ' <span class="q">(low)</span>' : ''}`;
+  $('#rcap').innerHTML = ` ${name(c)} @ ${fmt(c.start)}${c.speed ? ` · ${c.speed}` : ''} · ${c.score.toFixed(2)}${c.low ? ' <span class="q">(low)</span>' : ''}`;
   document.querySelectorAll('#tabs .tab').forEach((t, j) => t.classList.toggle('on', j === pend.tab));
 }
 $('#rloop').onchange = () => Q.loop = $('#rloop').checked;
 async function wait(done) { const s = await (await fetch('/status')).json();  // follows a replace / keep job on the server
   if (s.stage === 'working') { ui(false, false, s.msg); return setTimeout(() => wait(done), 400); }
   s.stage === 'error' ? ui(!pend, !!pend, 'Failed: ' + s.msg) : done(s); }
-function replace(m, path = '', start = 0) { const i = cur, first = !pend;
-  if (first) { P.pause(); pick(i, false); }  // the left is set once, paused on the shot's first frame; try-agains never touch it
-  post('/replace', {reel, shot: i, mode: m, path, start}).then(() => wait(s => compare({i, cs: s.cands, tab: 0}))); }
+function replace(m, path = '', start = 0) { const i = cur, first = !pend, speed = $('#spd').value;  // clips for the speed picked
+  if (first) { P.pause(); pick(i, false); $('#spd').value = speed; }  // the left is set once, paused on the shot's first frame; try-agains never touch it
+  post('/replace', {reel, shot: i, mode: m, path, start, speed}).then(() => wait(s => compare({i, cs: s.cands, tab: 0}))); }
 document.querySelectorAll('#choose [data-m]').forEach(b => b.onclick = () => replace(b.dataset.m));
 // ---- Choose a video: every video in the footage folder as icons, like Finder's Icons view. Click highlights; Enter, double-click or Select uses it; Space previews it whole
 const LV = $('#lv'), gs = $('#gsize'); let G = null, hi = -1;  // the grid (its tiles, the shot it was opened for), the highlighted tile
@@ -1158,15 +1199,16 @@ async function fill(g) {  // icons not made yet, one at a time per worker: what'
 }
 const searched = r => r.err ? `search stopped: ${r.err}` : r.total && r.done < r.total ? `still searching: ${r.done} / ${r.total} videos` : r.total ? `all ${r.total} videos searched` : 'search starting';
 async function browse(best = false) {  // best: Best found's clips for this shot (always fresh), on the same grid
-  const fresh = best || G?.best || G?.shot !== cur;  // a new grid for this shot; the same shot reopens as you left it
+  const fresh = best || G?.best || G?.shot !== cur || G?.speed !== $('#spd').value;  // a new grid for this shot and speed; the same shot reopens as you left it
   if (fresh) {
-    ui(false, false, best ? 'Loading the best clips found…' : 'Loading your videos…'); const r = await fetch(`/${best ? 'best' : 'list'}?reel=${encodeURIComponent(reel)}&shot=${cur}`).then(r => r.json()).catch(e => ({error: String(e)}));
+    ui(false, false, best ? 'Loading the best clips found…' : 'Loading your videos…'); const r = await fetch(`/${best ? 'best' : 'list'}?reel=${encodeURIComponent(reel)}&shot=${cur}&speed=${sp()}`).then(r => r.json()).catch(e => ({error: String(e)}));
     if (r.error) return ui(!pend, !!pend, 'Failed: ' + r.error);
     if (best && !r.tiles.length) return ui(!pend, !!pend, `Best found: no clips yet (${searched(r)})`);
-    G = {...r, shot: cur, top: 0, best}; hi = -1; seen.clear(); io.disconnect(); $('#gn').textContent = best ? `Best found for shot ${cur + 1}: ${r.tiles.length} clips · ${searched(r)}` : `${r.tiles.length} videos`;
+    G = {...r, shot: cur, top: 0, best, speed: $('#spd').value}; hi = -1; seen.clear(); io.disconnect();
+    $('#gn').textContent = best ? `Best found for shot ${cur + 1}: ${r.tiles.length} clips · ${searched(r)}${r.tiles[0].rough ? ` · ≈ rough scores at ${G.speed} until you keep a clip at it` : ''}` : `${r.tiles.length} videos`;
     $('#tiles').replaceChildren(...r.tiles.map((t, k) => { t.el = Object.assign(document.createElement('div'), {className: 'v' + (k === r.cur ? ' cur' : ''),
       innerHTML: '<div class="im"></div><span></span>', onclick: () => light(k), ondblclick: () => use(k)});
-      t.el.dataset.k = k; t.el.lastChild.textContent = best ? `${t.score.toFixed(2)} · ${t.name} @ ${fmt(t.start)}` : t.name; io.observe(t.el); return t.el; }));
+      t.el.dataset.k = k; t.el.lastChild.textContent = best ? `${t.rough ? '≈' : ''}${t.score.toFixed(2)} · ${t.name} @ ${fmt(t.start)}` : t.name; io.observe(t.el); return t.el; }));
     r.tiles.forEach((t, k) => paint(k));
   }
   ui(false, false); $('#grid').hidden = false; document.activeElement?.blur(); $('#tiles').scrollTop = G.top;
@@ -1190,7 +1232,7 @@ $('#gsel').onclick = $('#lsel').onclick = () => use(hi); $('#lx').onclick = unlo
 const SV = $('#sv'), AU = new Audio(), clamp = st => Math.max(0, Math.min(W.dur - W.len - 0.05, st)); let W = null, sbusy = false;
 async function slide(k = -1) {  // k: a grid tile; -1: the shot's own video, from its current moment
   if (k >= 0 && (!G.tiles[k] || G.tiles[k].short)) return; LV.pause(); document.body.style.cursor = 'progress';
-  const r = await fetch(`/slide?reel=${encodeURIComponent(reel)}&shot=${cur}&i=${k}`).then(r => r.json()).catch(e => ({error: String(e)})); document.body.style.cursor = '';
+  const r = await fetch(`/slide?reel=${encodeURIComponent(reel)}&shot=${cur}&i=${k}&speed=${sp()}`).then(r => r.json()).catch(e => ({error: String(e)})); document.body.style.cursor = '';
   if (r.error) return alert('Slide: ' + r.error);
   W = {...r, k, st: r.start}; $('#strip').style.backgroundImage = `url("${r.strip}")`; $('#win').style.width = `${100 * r.len / r.dur}%`;
   SV.src = `/sv?k=${k}&t=${Date.now()}`; AU.src ||= `/t/${D.template}/audio.wav`; $('#slide').hidden = false; document.activeElement?.blur(); place(r.start);
@@ -1201,11 +1243,11 @@ function place(st) {  // the window starts at st: the big player shows that fram
 }
 async function rescore() {  // one score at a time; only the latest window's is shown
   if (sbusy) return W.t = setTimeout(rescore, 200); sbusy = true; const w = W, st = W.st;
-  const r = await fetch(`/score?reel=${encodeURIComponent(reel)}&shot=${cur}&start=${st}`).then(r => r.json()).catch(e => ({error: String(e)})); sbusy = false;
+  const r = await fetch(`/score?reel=${encodeURIComponent(reel)}&shot=${cur}&start=${st}&speed=${sp()}`).then(r => r.json()).catch(e => ({error: String(e)})); sbusy = false;
   if (w === W && st === W.st) $('#sscore').textContent = r.error ? "score: can't tell" : `score ${r.score.toFixed(2)}`;
 }
-async function splay() {  // the window once, the video muted under the reel's audio for this shot; again stops it
-  if (!SV.paused) return stop(); SV.currentTime = W.st; AU.currentTime = T(D.shots[cur].start_f);
+async function splay() {  // the window once, the video muted under the reel's audio for this shot (at the speed's average pace); again stops it
+  if (!SV.paused) return stop(); SV.currentTime = W.st; AU.currentTime = T(D.shots[cur].start_f); SV.playbackRate = W.len / Math.max(W.shot, 0.01);
   await Promise.all([SV, AU].map(m => m.seeking && new Promise(ok => m.addEventListener('seeked', ok, {once: true})))); SV.play().catch(() => {}); AU.play().catch(() => {});
 }
 const stop = () => { SV.pause(); AU.pause(); if (W) SV.currentTime = W.st; };
@@ -1219,7 +1261,9 @@ function suse() { const k = W.k, st = W.st; unslide(); if (k >= 0) { unlook(); u
 const unslide = () => { stop(); clearTimeout(W?.t); SV.removeAttribute('src'); SV.load(); $('#slide').hidden = true; };
 SV.onerror = () => { if (SV.getAttribute('src') && W) { W.bad = true; place(W.st); } };
 $('#slideSame').onclick = () => slide(); $('#gslide').onclick = $('#lslide').onclick = () => slide(hi); $('#splay').onclick = splay; $('#suse').onclick = suse; $('#sx').onclick = unslide;
-$('#rep').onclick = () => ui(true, false); $('#x').onclick = () => ui(false, false);
+$('#rep').onclick = () => ui(true, false); $('#x').onclick = () => { ui(false, false); spd0(); };
+$('#spall').onclick = () => post('/speedall', {reel, speed: $('#spd').value}).then(r => r.error ? ui(false, false, 'Failed: ' + r.error)
+    : (location.hash = `shot=${(r.first < 0 ? cur : r.first) + 1}`, location.reload()));  // the page again with the reel's speed and the marks, at the first shot waiting
 $('#againSame').onclick = () => replace('same', pend.cs[pend.tab].src);  // 5 more moments of the current tab's video
 $('#againRand').onclick = () => replace('random');
 $('#export').onclick = () => post('/export', {reel, text: txOn()}).then(() => wait(s => ui(false, false, `Saved: ${s.folder}`)));
@@ -1229,14 +1273,16 @@ $('#capt').onclick = () => { const t = Object.assign(document.createElement('tex
   (navigator.clipboard?.writeText(caption) ?? Promise.reject()).catch(() => document.execCommand('copy')).finally(() => t.remove());
   $('#capt').textContent = 'Copied ✓'; setTimeout(() => $('#capt').textContent = 'Copy caption', 1500); };
 $('#cancel').onclick = () => post('/cancel', {}).then(() => { compare(null); ui(false, false); pick(cur); });
-$('#keep').onclick = () => { const i = pend.i; post('/keep', {tab: pend.tab}).then(() => wait(s => location.href = `${s.url}#shot=${i + 1}`)); };
+$('#keep').onclick = () => { const i = pend.i, nx = D.shots.findIndex((s, j) => j !== i && s.want);  // then the next shot still waiting for a clip at its new speed, if any
+  post('/keep', {tab: pend.tab}).then(() => wait(s => location.href = `${s.url}#shot=${(nx < 0 ? i : nx) + 1}`)); };
 pick((+location.hash.split('shot=')[1] || 1) - 1, false);
-if (location.protocol.startsWith('http') && D.template) { $('#rep').hidden = $('#export').hidden = $('#k4').hidden = $('#seedl').hidden = false;  // after a reload: a proposal still waiting, or a job still running
+if (location.protocol.startsWith('http') && D.template) { $('#rep').hidden = $('#export').hidden = $('#k4').hidden = $('#seedl').hidden = $('#spd').hidden = $('#spall').hidden = false; pick(cur, false);  // after a reload: a proposal still waiting, or a job still running
   fetch(`/caption?reel=${encodeURIComponent(reel)}`).then(r => r.json()).then(r => { caption = r.text || ''; $('#capt').hidden = !caption.trim(); }); txLoad();
   fetch('/status').then(r => r.json()).then(s => s.stage === 'preview' && s.reel === reel ? (pick(s.shot, false), compare({i: s.shot, cs: s.cands, tab: 0}))
     : s.stage === 'working' && wait(s => s.stage === 'preview' ? (pick(s.shot, false), compare({i: s.shot, cs: s.cands, tab: 0})) : location.href = s.url)); }
 </script>
 """
+PAGE, VIEW = (x.replace("<!--SPEEDS-->", "".join(f"<option>{k}</option>" for k in SPEEDS)) for x in (PAGE, VIEW))  # the speeds' dropdowns
 
 
 if __name__ == "__main__":
