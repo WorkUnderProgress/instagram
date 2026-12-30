@@ -3,11 +3,11 @@
 One file, Windows or Mac. Once: python3 -m pip install pyiqa==0.1.16 aesthetic-predictor-v2-5 open_clip_torch pillow-heif certifi "setuptools<81"
 Then: python3 pick_photos.py [FOLDER] (Windows: python instead of python3)
 Options: [--out DIR] [--port N] [--no-browser] [--similar 0.83]. The browser page opens by itself.
-Submit copies the picked originals to --out (default FOLDER/Picked_<date>); Quit writes nothing.
+Submit copies the picked originals to --out (default FOLDER/Picked_<date>), HEIC / WebP as full-size JPEGs for Canva; Quit writes nothing.
 """
 import argparse, datetime, http.server, io, json, os, pathlib, re, shutil, subprocess, sys, threading, time, urllib.parse, webbrowser
 import cv2, numpy as np
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 from pillow_heif import register_heif_opener
 
 if sys.stdout is None: # pythonw: no console, so libraries that print must not crash
@@ -20,6 +20,7 @@ MODELS = { # key: (name, AVA SRCC, s/photo, load s on this laptop), best first
     "v25": ("Aesthetic V2.5 (SigLIP)", 0.710, 5.3, 60), "laion_aes": ("LAION V2 (ViT-L/14)", 0.665, 1.5, 30)}
 BASE = ("CLIP B/32: stacks, sharpness (always on)", None, 0.15, 40)
 CACHE = ".pick_photos_cache.npz"
+SRGB = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")) # Submit's colour for converted photos
 NAMES = {m: v[0] for m, v in ({"base": BASE} | MODELS).items()}
 S, stop, worker, picks, root, files, keys, cache, order = {"n": 0, "N": 0, "done": False, "errors": {}, "models": []}, threading.Event(), None, None, None, [], [], {}, []
 clean = lambda s: pathlib.Path(s.strip().strip('"\'').strip()).expanduser()
@@ -60,6 +61,26 @@ def write_cache():
         ks = [k for k in keys if k[0] == d and "base" in cache.get(k, {})]
         ks and np.savez(d / CACHE, keys=np.array([k[1] for k in ks]), base=np.stack([cache[k]["base"] for k in ks]),
                         **{m: np.array([cache[k].get(m, np.nan) for k in ks]) for m in MODELS})
+
+
+def export(p, dest, used): # Submit, Canva-ready: JPG / PNG copied unchanged; HEIC / HEIF / WebP (and a PNG over Canva's 50 MB) -> a full-size JPEG, quality 95, full colour detail, upright,
+    conv = p.suffix.lower() in (".heic", ".heif", ".webp") or p.suffix.lower() == ".png" and p.stat().st_size >= 50e6 # standard colour (sRGB), its date and photo details kept. 1 if converted
+    d = dest.with_suffix(".jpg") if conv else dest
+    while d.name.lower() in used: # IMG_1.HEIC and IMG_1.JPG picked together: both kept
+        d = d.with_stem(d.stem + " (2)")
+    used.add(d.name.lower())
+    if not conv:
+        return shutil.copy2(p, d) and 0
+    im = Image.open(p); exif, icc = im.getexif(), im.info.get("icc_profile")
+    exif.get_ifd(0x8769) # the date taken lives in this sub-block: read so it's written back
+    im = ImageOps.exif_transpose(im); exif[0x0112] = 1 # upright, so no rotation left to apply
+    if "A" in im.getbands(): # see-through parts on white
+        im = Image.alpha_composite(Image.new("RGBA", im.size, "white"), im.convert("RGBA"))
+    if icc: # e.g. an iPhone's Display P3 -> sRGB, so colours don't shift in apps that ignore the profile
+        im = ImageCms.profileToProfile(im.convert("RGB"), ImageCms.ImageCmsProfile(io.BytesIO(icc)), SRGB, renderingIntent=ImageCms.Intent.PERCEPTUAL, outputMode="RGB")
+    im.convert("RGB").save(d, "JPEG", quality=95, subsampling=0, exif=exif, icc_profile=SRGB.tobytes())
+    shutil.copystat(p, d) # its file date too
+    return 1
 
 
 def choose(): # the system's folder dialog (Mac: Finder's, else Tk's, in a process of its own); "" if cancelled
@@ -204,10 +225,9 @@ class H(http.server.BaseHTTPRequestHandler):
         picks, out = body, a.out or (root or clean(a.folder)) / f"Picked_{datetime.date.today()}"
         stop.set()
         if picks:
-            out.mkdir(parents=True, exist_ok=True)
-            for i in picks:
-                shutil.copy2(files[i], out / " - ".join(filter(None, [group(i), files[i].name])))
-        self.send({"msg": f"Copied {len(picks)} photo(s) to {out}." if picks else "Nothing written."})
+            out.mkdir(parents=True, exist_ok=True); used = set()
+            made = sum(export(files[i], out / " - ".join(filter(None, [group(i), files[i].name])), used) for i in picks)
+        self.send({"msg": (f"Copied {len(picks)} photo(s) to {out}" + (f" ({made} saved as JPEG for Canva)." if made else ".")) if picks else "Nothing written."})
         threading.Thread(target=server.shutdown).start()
 
 
