@@ -566,14 +566,18 @@ def publish(d, data, out):  # the reel's .json + a viewer page that also works o
     S.update(reel=f"{d.name}/{out.name}", data=data, dir=d); save_stats(); return f"/t/{d.name}/{view.name}"
 
 
-def build(link, folder, tries, threshold, keys=("current",), seed=None, speed="Normal"):  # speed: the whole reel's, every shot at it (a shot can have its own later)
+def original(d, s, fps):  # the template's own clip for shot s, unscored, at the template's timing (a quarter frame early: lands on its first frame)
+    return {**{k: x for k, x in s.items() if k not in ("speed", "want")}, "src": str(d / "video.mp4"), "start": max(0, round((s["start_f"] - 0.25) / fps, 3)), "score": 0.0, "scores": {}, "low": False, "orig": True}
+
+
+def build(link, folder, tries, threshold, keys=("current",), seed=None, speed="Normal", orig=False):  # speed: the whole reel's, every shot at it (a shot can have its own later); orig: Keep all original
     busy("Getting the template"); d, T = template(link); pool = videos(folder)
     if not pool: raise RuntimeError(f"no videos in {folder}")
-    keys = models(list(keys)); rnd = random.Random(seed); plan = []; sp = {"speed": speed} if speed in SPEEDS and speed != "Normal" else {}
+    keys = list(keys) if orig else models(list(keys)); rnd = random.Random(seed); plan = []; sp = {"speed": speed} if speed in SPEEDS and speed != "Normal" else {}
     for k, s in enumerate(T["shots"]):
         for r in S["readers"].values(): r.cap and r.cap.release()  # previous shot's cv2 caps hold ffmpeg decoder threads; free them before this shot's search probes fresh videos
         S["readers"].clear(); S["metas"].clear()
-        plan.append({**s, **sp, **search(order(pool, rnd), need({**s, **sp}, T["fps"]), tries, threshold, rnd, f"Shot {k + 1} of {len(T['shots'])}", keys)})
+        plan.append(original(d, s, T["fps"]) if orig else {**s, **sp, **search(order(pool, rnd), need({**s, **sp}, T["fps"]), tries, threshold, rnd, f"Shot {k + 1} of {len(T['shots'])}", keys)})
     busy("Rendering"); out = d / f"reel_{stamp()}.mp4"; render(plan, T["fps"], out, d / "audio.wav")
     url = publish(d, {**T, "video": out.name, "shots": plan, "template": d.name, "folder": str(folder), "tries": tries, "threshold": threshold, "models": keys, **sp}, out)
     state.update(stage="done", url=url, path=str(out)); return out
@@ -613,7 +617,7 @@ def replace(reel, i, mode, path="", seed=None, start=0.0, speed="Normal"):  # 5 
             try: cands.append({**s, **search(vids, L, tries, thr, rnd, f"Shot {i + 1} · tab {k + 1}/5", keys)})
             except RuntimeError: pass
     if not cands and mode != "original": raise RuntimeError(f"no usable video longer than {L:.2f} s")
-    probe_video(o := d / "video.mp4"); s.pop("speed", None); cands.append({**s, "src": str(o), **rate(o, max(0, round((s["start_f"] - 0.25) / fps, 3)), max(need(s, fps), 0.5), keys), "low": False, "orig": True})  # a quarter frame early: lands on its first frame
+    probe_video(d / "video.mp4"); c = original(d, s, fps); cands.append({**c, **rate(Path(c["src"]), c["start"], max(need(c, fps), 0.5), keys)})
     (d / "previews").mkdir(exist_ok=True)
     for k, c in enumerate(cands):
         busy(f"Rendering {k + 1}/{len(cands)}"); out = d / "previews" / f"shot{i + 1}_tab{k + 1}_{stamp()}.mp4"
@@ -766,6 +770,10 @@ def speed_all(reel, speed):  # Whole reel: the reel's speed; every shot not at i
     data, d = editing(reel); data.pop("speed", None); speed != "Normal" and data.update(speed=speed)
     for s in data["shots"]: s.pop("want", None); (s.get("speed") or "Normal") != speed and s.update(want=speed)
     (TEMPLATES / reel).with_suffix(".json").write_text(json.dumps(data, indent=1)); return {"first": next((i for i, s in enumerate(data["shots"]) if "want" in s), -1)}
+
+
+def all_original(reel):  # All original: every shot the template's own clip, as a new version of the reel
+    data, d = editing(reel); data["shots"] = [original(d, s, data["fps"]) for s in data["shots"]]; return save(reel)
 
 
 def save(reel):  # a new version of the reel (earlier versions are kept)
@@ -946,8 +954,8 @@ class H(SimpleHTTPRequestHandler):
         if route == "/keep" and "pending" not in S: return self.reply({"error": "nothing to keep"})
         if route == "/speedall": return self.reply(speed_all(a["reel"], a["speed"]))
         job = {"/start": lambda: build(a["link"].strip(), Path(a["folder"].strip().strip('"')), int(a["tries"]), float(a["threshold"]),
-                                       [k for k in a.get("models", ["current"]) if k in MODELS] or ["current"], speed=a.get("speed", "Normal")),
-               "/replace": lambda: replace(a["reel"], int(a["shot"]), a["mode"], a.get("path", ""), start=float(a.get("start", 0)), speed=a.get("speed", "Normal")), "/keep": lambda: keep(int(a.get("tab", 0))), "/export": lambda: export(a["reel"], bool(a.get("text"))), "/4k": lambda: make4k(a["reel"], bool(a.get("text")), bool(a.get("sv")))}[route]
+                                       [k for k in a.get("models", ["current"]) if k in MODELS] or ["current"], speed=a.get("speed", "Normal"), orig=bool(a.get("orig"))),
+               "/replace": lambda: replace(a["reel"], int(a["shot"]), a["mode"], a.get("path", ""), start=float(a.get("start", 0)), speed=a.get("speed", "Normal")), "/keep": lambda: keep(int(a.get("tab", 0))), "/allorig": lambda: all_original(a["reel"]), "/export": lambda: export(a["reel"], bool(a.get("text"))), "/4k": lambda: make4k(a["reel"], bool(a.get("text")), bool(a.get("sv")))}[route]
         def run():
             WANT[0] += 1  # Best found's worker lets it have the models next
             with SCORE:
@@ -978,7 +986,7 @@ small{color:#777;min-height:15px;font-size:11px} .bad{color:#e74c3c} .ok{color:#
 input[type=range]{accent-color:#e67e22;width:100%;margin:2px 0} .ends{display:flex;justify-content:space-between;color:#555;font-size:10px} #eta{color:#ccc;font-size:13px;text-align:center;min-height:18px} #eta b{color:#f5b041}
 .models{display:flex;flex-direction:column;gap:2px} .models a{color:#f5b041;cursor:pointer;font-size:11px} .m{display:grid;grid-template-columns:18px 118px 1fr 74px 52px;gap:6px;align-items:center;font-size:12px;padding:3px 4px;border-radius:6px;cursor:pointer} .m:hover{background:#1b1b1b}
 .m input{accent-color:#e67e22;margin:0} .m .j{color:#888;font-size:11px} .m .t{color:#f5b041;text-align:right;font-size:11px} .m .d{color:#e67e22;letter-spacing:1px;font-size:10px} .m .dl{grid-column:3/6;color:#666;font-size:10px;margin-top:-3px}
-button{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;border:0;border-radius:18px;padding:9px;font-weight:600;font-size:14px;cursor:pointer} button:disabled{background:#333;color:#777;cursor:default} #prog{display:none;flex-direction:column;gap:8px} #msg{color:#ccc} #err{color:#e74c3c}
+button{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;border:0;border-radius:18px;padding:9px;font-weight:600;font-size:14px;cursor:pointer} #orig{margin-top:-8px} #orig:not(:disabled){background:#1e1e1e;color:#ddd;outline:1px solid #333} button:disabled{background:#333;color:#777;cursor:default} #prog{display:none;flex-direction:column;gap:8px} #msg{color:#ccc} #err{color:#e74c3c}
 .track{height:4px;border-radius:2px;background:#222;overflow:hidden} .track div{height:100%;width:30%;background:#e67e22;animation:s 1.2s infinite ease-in-out} @keyframes s{0%{margin-left:-30%}100%{margin-left:100%}}
 </style>
 <main>
@@ -994,13 +1002,13 @@ button{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;border:0;bor
   <div class="ends"><span>0.20 · any decent clip</span><span>0.80 · only the best</span></div><small>Minimum quality a clip must score: 0.40 ≈ better than 40% of typical clips. Higher looks better but takes longer.</small></div>
 <label>Speed<select id="speed"><!--SPEEDS--></select><small>Every shot plays at it, and its clip is found for it. You can give single shots their own speed later.</small></label>
 <div id="eta"></div>
-<button id="go" disabled>Make my reel</button>
+<button id="go" disabled>Make my reel</button><button id="orig" disabled title="Every shot the template's own clip (no search: ready in about a minute). Replace only the cuts you want; a replaced clip is found for the speed above">Keep all original</button>
 <div id="prog"><div class="track"><div></div></div><div id="msg"></div></div><div id="err"></div>
 </main>
 <script>
 const $ = s => document.querySelector(s); let S = {}, folder = null, timer, ftimer, started = false;
 const mmss = s => s < 60 ? `${s} s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')} s`;
-const ready = () => $('#go').disabled = !(folder && folder.videos > 0 && S.tpl?.status === 'ready' && S.tpl.link === $('#link').value.trim() && S.stage !== 'working');
+const ready = () => $('#go').disabled = $('#orig').disabled = !(folder && folder.videos > 0 && S.tpl?.status === 'ready' && S.tpl.link === $('#link').value.trim() && S.stage !== 'working');
 async function eta() {
   $('#triesV').textContent = $('#tries').value; $('#thresholdV').textContent = (+$('#threshold').value).toFixed(2);
   if (!(S.tpl?.status === 'ready' && folder?.videos)) return $('#eta').textContent = 'Paste a link and a folder to see how long it will take.';
@@ -1030,8 +1038,9 @@ async function poll() {  // the server's state, twice a second
   $('#prog').style.display = s.stage === 'working' ? 'flex' : 'none'; $('#msg').textContent = s.msg || '';
   $('#err').textContent = s.stage === 'error' ? 'Failed: ' + s.msg : ''; if (tplChanged) eta(); ready(); setTimeout(poll, 500);
 }
-$('#go').onclick = async () => { started = true; $('#err').textContent = '';
-  await fetch('/start', {method: 'POST', body: JSON.stringify({link: $('#link').value, folder: $('#folder').value, tries: $('#tries').value, threshold: $('#threshold').value, models: ticked(), speed: $('#speed').value})}); };
+const start = async orig => { started = true; $('#err').textContent = '';  // orig: Keep all original
+  await fetch('/start', {method: 'POST', body: JSON.stringify({link: $('#link').value, folder: $('#folder').value, tries: $('#tries').value, threshold: $('#threshold').value, models: ticked(), speed: $('#speed').value, orig})}); };
+$('#go').onclick = () => start(false); $('#orig').onclick = () => start(true);
 fetch('/status').then(r => r.json()).then(s => { $('#tries').max = s.max_tries; $('#maxT').textContent = s.max_tries;
   $('#tries').value = s.tries; $('#threshold').value = s.threshold; eta(); poll(); });
 </script>
@@ -1062,8 +1071,8 @@ figure{margin:0;flex:1;min-width:0;display:flex;flex-direction:column;align-item
 </style>
 <div id="bar"><span id="head"></span></div>
 <div id="ctl"><button id="prev">◀ Prev</button><button id="play">Play shot</button><button id="next">Next ▶</button>
-<label><input type="checkbox" id="loop" checked> Loop shot</label><button id="all">Play whole reel</button><button id="rep" hidden>Replace clip</button>
-<select id="spd" hidden title="This shot's speed: pick one, then a clip for it (Original keeps the template's own timing)"><!--SPEEDS--></select><button id="spall" hidden title="Make this the whole reel's speed: every shot not at it then needs a clip for it, picked by you shot by shot (marked on the bar; it plays as before until you keep one)">Whole reel</button>
+<label><input type="checkbox" id="loop" autocomplete="off"> Loop shot</label><button id="all">Play whole reel</button><button id="rep" hidden>Replace clip</button>
+<select id="spd" hidden title="This shot's speed: pick one, then a clip for it (Original keeps the template's own timing)"><!--SPEEDS--></select><button id="spall" hidden title="Make this the whole reel's speed: every shot not at it then needs a clip for it, picked by you shot by shot (marked on the bar; it plays as before until you keep one)">Whole reel</button><button id="allo" hidden title="Every shot the template's own clip, as a new version of the reel">All original</button>
 <button id="export" class="hot" hidden>Save reel</button><button id="capt" hidden title="The template post's caption, to paste under your reel (Save reel also writes it as caption.txt)">Copy caption</button><label id="txl" hidden title="The template's own on-video text: same font, place and timing. Only shows or hides it; Save reel and Make 4K follow this box and the pieces ticked in the list on the right">
 <input type="checkbox" id="tx" checked> <span id="txn">On-video text</span></label>
 <label id="seedl" hidden title="Make 4K also makes a SeedVR2 4K version after AI smooth: experimental; on a Mac it can take hours"><input type="checkbox" id="seed" autocomplete="off"> + SeedVR2</label>
@@ -1137,12 +1146,14 @@ function pick(i, play = true) {
   seek(s.start_f); if (play) P.play().catch(() => {}); mark(cur);
   $('#info').innerHTML = `Shot ${cur + 1} of ${D.shots.length}: ${fmt(T(s.start_f))} - ${fmt(T(s.end_f))} · ${s.len_s.toFixed(2)} s · frames ${s.start_f}-${s.end_f - 1} · reel speed ${D.speed || 'Normal'}`
     + (c ? ` · <span class="${c.sure ? '' : 'q'}">cut ${c.sure ? '' : '(unsure) '}by ${c.by.join('+')}</span>` : '')
-    + (s.src ? `<br>from ${name(s)} @ ${fmt(s.start)}${s.speed ? ` · ${s.speed}` : ''} · score ${s.score.toFixed(2)}${s.low ? ' <span class="q">(low: best found)</span>' : ''}`
+    + (s.src ? `<br>from ${name(s)} @ ${fmt(s.start)}${s.speed ? ` · ${s.speed}` : ''}${sc(s)}${s.low ? ' <span class="q">(low: best found)</span>' : ''}`
       + (s.scores && Object.keys(s.scores).length > 1 ? ` (${Object.entries(s.scores).map(([k, v]) => `${k} ${v.toFixed(2)}`).join(' · ')})` : '') : '');
-  $('#lcap').innerHTML = s.src ? ` ${name(s)} @ ${fmt(s.start)}${s.speed ? ` · ${s.speed}` : ''} · ${s.score.toFixed(2)}` : ''; $('#choose [data-m=same]').disabled = $('#slideSame').disabled = !!s.orig;  // "same video" of the original: the template itself
+  $('#lcap').innerHTML = s.src ? ` ${name(s)} @ ${fmt(s.start)}${s.speed ? ` · ${s.speed}` : ''}${sc(s)}` : ''; $('#choose [data-m=same]').disabled = $('#slideSame').disabled = !!s.orig;  // "same video" of the original: the template itself
   spd0(); if (s.want && !pend && !$('#rep').hidden) ui(true, false, `Shot ${cur + 1} needs a clip at ${s.want}`);  // All shots: a shot still waiting opens Replace
 }
-const spd0 = () => $('#spd').value = D.shots[cur].want || D.shots[cur].speed || 'Normal', sp = () => encodeURIComponent($('#spd').value);  // the speed the next clip is found for
+const spd0 = () => $('#spd').value = D.shots[cur].want || D.shots[cur].speed || (D.shots[cur].orig && D.speed) || 'Normal', sp = () => encodeURIComponent($('#spd').value);  // the speed the next clip is found for (an original's: the reel's)
+const sc = s => s.orig && !Object.keys(s.scores || {}).length ? '' : ` · score ${s.score.toFixed(2)}`;  // an original kept with All original isn't scored
+$('#allo').onclick = () => confirm(`Put the template's own clip in all ${D.shots.length} shots? (This version stays saved.)`) && post('/allorig', {reel}).then(() => wait(s => location.href = `${s.url}#shot=${cur + 1}`));
 $('#spd').onchange = () => ui(true, false, `Shot ${cur + 1} at ${$('#spd').value}: find a clip for it`);
 $('#bar').onclick = e => { if (pend) return; const x = (e.clientX - $('#bar').getBoundingClientRect().left) / $('#bar').clientWidth * D.frames;
   pick(D.shots.findIndex(s => x < s.end_f)); };
@@ -1276,7 +1287,7 @@ $('#cancel').onclick = () => post('/cancel', {}).then(() => { compare(null); ui(
 $('#keep').onclick = () => { const i = pend.i, nx = D.shots.findIndex((s, j) => j !== i && s.want);  // then the next shot still waiting for a clip at its new speed, if any
   post('/keep', {tab: pend.tab}).then(() => wait(s => location.href = `${s.url}#shot=${(nx < 0 ? i : nx) + 1}`)); };
 pick((+location.hash.split('shot=')[1] || 1) - 1, false);
-if (location.protocol.startsWith('http') && D.template) { $('#rep').hidden = $('#export').hidden = $('#k4').hidden = $('#seedl').hidden = $('#spd').hidden = $('#spall').hidden = false; pick(cur, false);  // after a reload: a proposal still waiting, or a job still running
+if (location.protocol.startsWith('http') && D.template) { $('#rep').hidden = $('#export').hidden = $('#k4').hidden = $('#seedl').hidden = $('#spd').hidden = $('#spall').hidden = $('#allo').hidden = false; pick(cur, false);  // after a reload: a proposal still waiting, or a job still running
   fetch(`/caption?reel=${encodeURIComponent(reel)}`).then(r => r.json()).then(r => { caption = r.text || ''; $('#capt').hidden = !caption.trim(); }); txLoad();
   fetch('/status').then(r => r.json()).then(s => s.stage === 'preview' && s.reel === reel ? (pick(s.shot, false), compare({i: s.shot, cs: s.cands, tab: 0}))
     : s.stage === 'working' && wait(s => s.stage === 'preview' ? (pick(s.shot, false), compare({i: s.shot, cs: s.cands, tab: 0})) : location.href = s.url)); }
