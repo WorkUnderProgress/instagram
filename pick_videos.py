@@ -3,7 +3,9 @@
 The first run installs the packages it needs into this Python; work is kept next to this file (templates/, .cache/). Needs ffmpeg 7+
 (+ deno for YouTube Shorts). The page takes the link, your footage folder, the scoring models, tries and threshold; each shot gets
 random clips of random videos until one clears the threshold (else the best, marked low), rendered under the reel's audio. The viewer
-replaces clips; Save reel writes <footage folder>/template_reel_output/<reel id>/ (the reel + one clip per shot)."""
+replaces clips; Save reel writes <footage folder>/template_reel_output/<reel id>/ (the reel + one clip per shot).
+A video file works in place of the link: paste its path or press Choose video, then Keep all original + Make 4K. Or without the page:
+    python template_reel.py --video my_reel.mp4 [--folder OUT]        its 4K 120 fps version, in OUT/template_reel_output/ (OUT: the video's folder)"""
 import argparse, datetime, hashlib, importlib.util, json, os, random, re, shutil, statistics, subprocess, sys, threading, time, traceback, types, webbrowser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -119,12 +121,21 @@ def friendly(e):
     return str(e)
 
 
+def local(link):  # a video file given instead of a link (pasted, quoted, dragged into a terminal, ~ or file://): its path; None for a web link
+    if re.match(r"https?://", s := link.strip().strip("\"'")): return None
+    s = unquote(s[7:]) if s.startswith("file://") else s
+    p = next((p for x in (s, s.replace("\\ ", " ")) if (p := Path(x).expanduser()).is_file()), None)
+    if p is None: raise RuntimeError(f"not a web link, and no video file there: {s}")
+    if p.suffix.lower() not in VIDEO_EXT: raise RuntimeError(f"not a video file: {p.name}")
+    return p.resolve()
+
+
 def fetch(link):  # Reel / Short link, or a video file -> templates/<id>/video.mp4 + audio.wav + source.json (no repeat download)
     import yt_dlp; from yt_dlp.cookies import CookieLoadError
     why = lambda x: x.__context__ if isinstance(x, CookieLoadError) and x.__context__ else x  # what the browser said, not just 'failed to load cookies'
-    if Path(link).is_file():
-        info = {"id": re.sub(r"[^\w.-]+", "_", Path(link).stem)[:80], "title": Path(link).stem, "url": str(Path(link).resolve())}; d = TEMPLATES / info["id"]
-        if not (d / "video.mp4").exists(): d.mkdir(parents=True, exist_ok=True); shutil.copyfile(link, d / "video.mp4")
+    if p := local(link):  # (its id has a hash of the file: another video with the same name, or a new export of it, is a new template)
+        info = {"id": f"{re.sub(r'[^\w.-]+', '_', p.stem)[:70]}_{tkey(p)[:8]}", "title": p.stem, "url": str(p)}; d = TEMPLATES / info["id"]
+        if not (d / "video.mp4").exists(): d.mkdir(parents=True, exist_ok=True); shutil.copyfile(p, t := d / "video.part"); t.replace(d / "video.mp4")
     else:
         quiet = type("Quiet", (), {k: lambda self, m: None for k in ("debug", "info", "warning", "error")})()
         base = {"quiet": True, "no_warnings": True, "logger": quiet, "noplaylist": True, "noprogress": True, "format": "bv*+ba/b", "merge_output_format": "mp4",
@@ -147,8 +158,8 @@ def fetch(link):  # Reel / Short link, or a video file -> templates/<id>/video.m
         info = {k: info.get(k) for k in ("id", "title", "uploader", "webpage_url")} | {"url": link}
     if not (a := d / "audio.wav").exists() or a.stat().st_mtime < (d / "video.mp4").stat().st_mtime:
         s = {x["codec_type"]: x for x in reversed(probe(d / "video.mp4")["streams"])}
-        if "audio" not in s: raise RuntimeError(f"no audio track in {d / 'video.mp4'}")
-        ff(["-i", d / "video.mp4", "-vn", "-ar", 48000, "-ac", 2, "-c:a", "pcm_s16le", a], "audio extract")
+        if "audio" not in s and not local(link): raise RuntimeError(f"no audio track in {d / 'video.mp4'}")
+        ff([*(["-i", d / "video.mp4"] if "audio" in s else ["-f", "lavfi", "-t", describe(d / "video.mp4")["duration_s"], "-i", "anullsrc=r=48000:cl=stereo"]), "-vn", "-ar", 48000, "-ac", 2, "-c:a", "pcm_s16le", a], "audio extract")
         (d / "source.json").write_text(json.dumps(info | {"fps": fraction(s["video"]["avg_frame_rate"]), "size": [s["video"]["width"], s["video"]["height"]]}, indent=2, ensure_ascii=False), encoding="utf-8")
     return d
 
@@ -476,8 +487,10 @@ def scorer(keys): n = {k: dist(k, stats.get("raw:" + k, [])) for k in keys}; ret
 
 
 # ---------------------------------------------------------------- filling the shots
-def choose():  # the system's folder dialog (Mac: Finder's, else Tk's, in a process of its own); "" if cancelled
-    cmd = ["osascript", "-e", "activate", "-e", 'POSIX path of (choose folder with prompt "Footage folder")'] if sys.platform == "darwin" else [sys.executable, "-c",
+def choose(video=False):  # the system's folder (or video file) dialog (Mac: Finder's, else Tk's, in a process of its own); "" if cancelled
+    if video: cmd = ["osascript", "-e", "activate", "-e", 'POSIX path of (choose file with prompt "Video" of type {"public.movie"})'] if sys.platform == "darwin" else [sys.executable, "-c",
+                     "import tkinter as t, tkinter.filedialog as f; r = t.Tk(); r.withdraw(); r.attributes('-topmost', 1); print(f.askopenfilename(title='Video', initialdir='~'))"]
+    else: cmd = ["osascript", "-e", "activate", "-e", 'POSIX path of (choose folder with prompt "Footage folder")'] if sys.platform == "darwin" else [sys.executable, "-c",
            "import tkinter as t, tkinter.filedialog as f; r = t.Tk(); r.withdraw(); r.attributes('-topmost', 1); print(f.askdirectory(title='Footage folder', initialdir='~'))"]
     return subprocess.run(cmd, capture_output=True, encoding="utf-8", env=os.environ | {"PYTHONIOENCODING": "utf-8"}).stdout.strip()
 
@@ -571,8 +584,8 @@ def original(d, s, fps):  # the template's own clip for shot s, unscored, at the
 
 
 def build(link, folder, tries, threshold, keys=("current",), seed=None, speed="Normal", orig=False):  # speed: the whole reel's, every shot at it (a shot can have its own later); orig: Keep all original
-    busy("Getting the template"); d, T = template(link); pool = videos(folder)
-    if not pool: raise RuntimeError(f"no videos in {folder}")
+    busy("Getting the template"); d, T = template(link); pool = [] if orig else videos(folder)
+    if not (pool or orig): raise RuntimeError(f"no videos in {folder}")
     keys = list(keys) if orig else models(list(keys)); rnd = random.Random(seed); plan = []; sp = {"speed": speed} if speed in SPEEDS and speed != "Normal" else {}
     for k, s in enumerate(T["shots"]):
         for r in S["readers"].values(): r.cap and r.cap.release()  # previous shot's cv2 caps hold ffmpeg decoder threads; free them before this shot's search probes fresh videos
@@ -878,7 +891,8 @@ def make4k(reel, text=False, sv4=False):  # Make 4K: each shot from its original
             for s, N in zip(shots, lens):  # each shot: its video at its own frame rate, from the clip's start, read as far as the shot needs
                 if not (m := probe_video(v := Path(s["src"]))): raise RuntimeError(f"4K: can't read {v.name}")
                 buf, r = {}, m["fps"] or 30; xs = remap(s.get("speed"), N / fps, np.arange(N + 1) / fps) * r  # the video's frame (a fraction: between two) at each of the shot's frames
-                dec = subprocess.Popen([binary("ffmpeg"), "-v", "error", "-ss", f"{s['start']:.3f}", "-i", str(v), "-an", "-vf", ",".join(normalise(m, r)[:-1]), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
+                dec = subprocess.Popen([binary("ffmpeg"), "-v", "error", "-ss", f"{s['start']:.3f}", "-i", str(v), "-an", "-vf", ",".join(normalise(m, r)[:-1]),
+                                        *(["-frames:v", str(max(1, round(N * r / fps)))] if s.get("orig") else []), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE)
                 for j in range(N):
                     x, dx = xs[j], xs[j + 1] - xs[j]; a = int(x + 0.01)
                     f = (np.mean([at(i) for i in range(a, int(x + dx + 0.01))], 0).round().astype(np.uint8) if dx > 1.05  # past more than one of its frames per frame: those blended (motion blur)
@@ -923,7 +937,7 @@ class H(SimpleHTTPRequestHandler):
         if q[0] == "/count":
             if not str(f := Path(a.get("path", "").strip().strip('"'))).strip(". ") or not f.is_dir(): return self.reply({"error": "not a folder"})
             vs = videos(f); return self.reply({"videos": len(vs), "folders": len({v.parent for v in vs})})
-        if q[0] == "/choose": return self.reply({"path": choose()})
+        if q[0] == "/choose": return self.reply({"path": choose("video" in a)})  # /choose?video=1: a video file
         if q[0] == "/models": return self.reply(model_info())
         if q[0] == "/estimate": return self.reply(estimate(int(a["shots"]), int(a["tries"]), float(a["threshold"]), max(1, int(a["videos"])),
                                                            [k for k in a.get("models", "current").split(",") if k in MODELS] or ["current"]))
@@ -953,7 +967,7 @@ class H(SimpleHTTPRequestHandler):
         if state["stage"] == "working": return self.reply({"error": "already running"})
         if route == "/keep" and "pending" not in S: return self.reply({"error": "nothing to keep"})
         if route == "/speedall": return self.reply(speed_all(a["reel"], a["speed"]))
-        job = {"/start": lambda: build(a["link"].strip(), Path(a["folder"].strip().strip('"')), int(a["tries"]), float(a["threshold"]),
+        job = {"/start": lambda: build(a["link"].strip(), Path(f) if (f := a["folder"].strip().strip('"')) else local(a["link"]).parent, int(a["tries"]), float(a["threshold"]),
                                        [k for k in a.get("models", ["current"]) if k in MODELS] or ["current"], speed=a.get("speed", "Normal"), orig=bool(a.get("orig"))),
                "/replace": lambda: replace(a["reel"], int(a["shot"]), a["mode"], a.get("path", ""), start=float(a.get("start", 0)), speed=a.get("speed", "Normal")), "/keep": lambda: keep(int(a.get("tab", 0))), "/allorig": lambda: all_original(a["reel"]), "/export": lambda: export(a["reel"], bool(a.get("text"))), "/4k": lambda: make4k(a["reel"], bool(a.get("text")), bool(a.get("sv")))}[route]
         def run():
@@ -981,7 +995,7 @@ class H(SimpleHTTPRequestHandler):
 PAGE = r"""<!doctype html><meta charset="utf-8"><title>Template reel</title>
 <style>
 body{margin:0;font:14px system-ui,sans-serif;background:#111;color:#eee;display:grid;place-items:center;min-height:100vh} main{width:min(520px,92vw);display:flex;flex-direction:column;gap:16px} h1{font-size:18px;font-weight:600;margin:0}
-label,.f{display:flex;flex-direction:column;gap:5px;color:#aaa;font-size:12px} #choose{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;font-weight:400;text-align:left;padding:9px 11px} summary{color:#777;font-size:11px;cursor:pointer} input[type=text]{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;padding:9px 11px;font-size:14px} input:focus{outline:none;border-color:#e67e22} select{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;padding:8px 10px;font-size:14px}
+label,.f{display:flex;flex-direction:column;gap:5px;color:#aaa;font-size:12px} #choose,.pickb{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;font-weight:400;text-align:left;padding:9px 11px} summary{color:#777;font-size:11px;cursor:pointer} input[type=text]{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;padding:9px 11px;font-size:14px} input:focus{outline:none;border-color:#e67e22} select{background:#1b1b1b;color:#eee;border:1px solid #333;border-radius:8px;padding:8px 10px;font-size:14px}
 small{color:#777;min-height:15px;font-size:11px} .bad{color:#e74c3c} .ok{color:#8c8} .sl{display:flex;flex-direction:column;gap:3px} .sl .top,.models .top{display:flex;justify-content:space-between;color:#aaa;font-size:12px} .sl b{color:#f5b041;font-weight:600}
 input[type=range]{accent-color:#e67e22;width:100%;margin:2px 0} .ends{display:flex;justify-content:space-between;color:#555;font-size:10px} #eta{color:#ccc;font-size:13px;text-align:center;min-height:18px} #eta b{color:#f5b041}
 .models{display:flex;flex-direction:column;gap:2px} .models a{color:#f5b041;cursor:pointer;font-size:11px} .m{display:grid;grid-template-columns:18px 118px 1fr 74px 52px;gap:6px;align-items:center;font-size:12px;padding:3px 4px;border-radius:6px;cursor:pointer} .m:hover{background:#1b1b1b}
@@ -991,7 +1005,7 @@ button{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;border:0;bor
 </style>
 <main>
 <h1>Template reel</h1>
-<label>Instagram Reel or YouTube Short link<input type="text" id="link" placeholder="https://www.instagram.com/reel/..." autofocus><small id="tpl"></small></label>
+<div class="f">Instagram Reel or YouTube Short link, or a video file<input type="text" id="link" placeholder="https://www.instagram.com/reel/... or /path/to/video.mp4" autofocus><button class="pickb" id="choosev">Choose video…</button><small id="tpl"></small></div>
 <div class="f">Footage folder (all subfolders are searched)<button id="choose">Choose folder…</button><small id="count"></small>
   <details><summary>or paste a path</summary><input type="text" id="folder" placeholder="paste the folder path" style="width:100%;box-sizing:border-box;margin-top:5px"></details></div>
 <div class="models"><div class="top"><span>Scoring models (equal weight; tick one or more)</span><a id="vbench">VBench set</a></div><div id="mlist"></div>
@@ -1008,7 +1022,9 @@ button{background:linear-gradient(90deg,#f5b041,#e67e22);color:#111;border:0;bor
 <script>
 const $ = s => document.querySelector(s); let S = {}, folder = null, timer, ftimer, started = false;
 const mmss = s => s < 60 ? `${s} s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')} s`;
-const ready = () => $('#go').disabled = $('#orig').disabled = !(folder && folder.videos > 0 && S.tpl?.status === 'ready' && S.tpl.link === $('#link').value.trim() && S.stage !== 'working');
+const isLink = l => /^https?:\/\//.test(l), isFile = l => /^["']?(\/|~|file:|[A-Za-z]:[\\/]|\\\\)/.test(l);
+const ready = () => { const l = $('#link').value.trim(), t = S.tpl?.status === 'ready' && S.tpl.link === l && S.stage !== 'working', f = folder?.videos > 0;
+  $('#go').disabled = !(t && f); $('#orig').disabled = !(t && (f || isFile(l) && !$('#folder').value.trim())); };  // a video file's own shots need no footage folder (4K is saved next to the video)
 async function eta() {
   $('#triesV').textContent = $('#tries').value; $('#thresholdV').textContent = (+$('#threshold').value).toFixed(2);
   if (!(S.tpl?.status === 'ready' && folder?.videos)) return $('#eta').textContent = 'Paste a link and a folder to see how long it will take.';
@@ -1023,12 +1039,14 @@ fetch('/models').then(r => r.json()).then(ms => { $('#mlist').innerHTML = ms.map
   document.querySelectorAll('#mlist input').forEach(c => c.onchange = () => { if (!ticked().length) c.checked = true; eta(); }); });
 $('#vbench').onclick = () => { document.querySelectorAll('#mlist input').forEach(c => c.checked = ['laion_aes', 'musiq-spaq'].includes(c.value)); eta(); };
 $('#link').oninput = () => { clearTimeout(timer); timer = setTimeout(() => { const l = $('#link').value.trim();
-  if (/^https?:\/\//.test(l)) fetch('/template', {method: 'POST', body: JSON.stringify({link: l})}); }, 400); ready(); };
+  if (isLink(l) || isFile(l)) fetch('/template', {method: 'POST', body: JSON.stringify({link: l})}); }, 400); ready(); };
 $('#folder').oninput = () => { clearTimeout(ftimer); folder = null; ready(); eta(); ftimer = setTimeout(async () => { const p = $('#folder').value.trim();
   const c = await (await fetch('/count?path=' + encodeURIComponent(p))).json(); folder = c.error ? null : c;
   $('#count').className = folder?.videos ? 'ok' : 'bad'; $('#count').textContent = p && `${p} · ` + (c.error || `${c.videos} videos in ${c.folders} folder(s)`); ready(); eta(); }, 300); };
 $('#choose').onclick = async () => { $('#choose').disabled = true; const r = await (await fetch('/choose')).json(); $('#choose').disabled = false;  // the system's folder dialog
   if (r.path) { $('#folder').value = r.path; $('#folder').oninput(); } };
+$('#choosev').onclick = async () => { $('#choosev').disabled = true; const r = await (await fetch('/choose?video=1')).json(); $('#choosev').disabled = false;
+  if (r.path) { $('#link').value = r.path; $('#link').oninput(); } };
 async function poll() {  // the server's state, twice a second
   const s = await (await fetch('/status')).json(), tplChanged = JSON.stringify(s.tpl) !== JSON.stringify(S.tpl); S = s;
   if (s.stage === 'done' && started) return location.href = s.url;
@@ -1288,7 +1306,7 @@ $('#keep').onclick = () => { const i = pend.i, nx = D.shots.findIndex((s, j) => 
   post('/keep', {tab: pend.tab}).then(() => wait(s => location.href = `${s.url}#shot=${(nx < 0 ? i : nx) + 1}`)); };
 pick((+location.hash.split('shot=')[1] || 1) - 1, false);
 if (location.protocol.startsWith('http') && D.template) { $('#rep').hidden = $('#export').hidden = $('#k4').hidden = $('#seedl').hidden = $('#spd').hidden = $('#spall').hidden = $('#allo').hidden = false; pick(cur, false);  // after a reload: a proposal still waiting, or a job still running
-  fetch(`/caption?reel=${encodeURIComponent(reel)}`).then(r => r.json()).then(r => { caption = r.text || ''; $('#capt').hidden = !caption.trim(); }); txLoad();
+  fetch(`/caption?reel=${encodeURIComponent(reel)}`).then(r => r.json()).then(r => { caption = r.text || ''; $('#capt').hidden = !caption.trim(); }); D.shots.every(s => s.orig) || txLoad();  // (all original: the text is already in the picture)
   fetch('/status').then(r => r.json()).then(s => s.stage === 'preview' && s.reel === reel ? (pick(s.shot, false), compare({i: s.shot, cs: s.cands, tab: 0}))
     : s.stage === 'working' && wait(s => s.stage === 'preview' ? (pick(s.shot, false), compare({i: s.shot, cs: s.cands, tab: 0})) : location.href = s.url)); }
 </script>
@@ -1300,7 +1318,17 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=0); ap.add_argument("--no-browser", action="store_true")
     ap.add_argument("--cookies-from-browser", metavar="BROWSER", help="for a Reel that needs a login: safari, chrome, edge, firefox")
+    ap.add_argument("--video", metavar="FILE", help="no page: make this video's 4K 120 fps version"); ap.add_argument("--folder", metavar="OUT", help="with --video: where to save it (default: the video's folder)")
     a = ap.parse_args()
+    if a.video:  # every shot the video's own (Keep all original), then Make 4K; progress on one line
+        done = threading.Event()
+        def show():
+            while not done.wait(5): print(f"\r{state.get('msg', '')[:110]:110}", end="", flush=True)
+        threading.Thread(target=show, daemon=True).start()
+        try: reel = build(a.video, Path(a.folder).expanduser().resolve() if a.folder else local(a.video).parent, TRIES, THRESHOLD, orig=True); print(f"\n{len(S['data']['shots'])} shots", flush=True); out = make4k(S["reel"])
+        except RuntimeError as e: sys.exit(f"\nFailed: {e}")
+        finally: done.set()
+        sys.exit(print(f"\nSaved: {next(out.glob('*_4k_ai_smooth.mp4'))}"))
     if a.cookies_from_browser: COOKIES["cookiesfrombrowser"] = (a.cookies_from_browser,)
     srv = ThreadingHTTPServer(("127.0.0.1", a.port), H); url = f"http://127.0.0.1:{srv.server_port}/"
     print(f"template_reel: {url}  (Ctrl+C to stop)", flush=True)
